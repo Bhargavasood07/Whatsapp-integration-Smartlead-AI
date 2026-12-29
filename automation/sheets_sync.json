@@ -1,0 +1,68 @@
+{
+  "name": "WA-SmartLead - Google Sheets CRM Sync",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {"interval": [{"field": "minutes", "minutesInterval": 15}]}
+      },
+      "id": "node-schedule-sync",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT l.id AS lead_id, c.phone, c.name, l.score, l.stage, l.product_interest, l.quantity, l.target_date, c.opted_out, l.next_followup_at, l.notes, l.updated_at FROM leads l JOIN contacts c ON c.id = l.contact_id WHERE l.last_synced_at IS NULL OR l.updated_at > l.last_synced_at ORDER BY l.updated_at ASC LIMIT 100;"
+      },
+      "id": "node-pg-unsynced",
+      "name": "Fetch Unsynced Leads",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300],
+      "notes": "Supabase is the source of truth; failed Sheets writes are retried automatically on the next run."
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {"__rl": true, "mode": "id", "value": "={{$env.GOOGLE_SHEET_ID}}"},
+        "sheetName": {"__rl": true, "mode": "name", "value": "Leads"},
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "matchingColumns": ["lead_id"]
+        }
+      },
+      "id": "node-sheets-upsert",
+      "name": "Upsert Google Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [700, 300],
+      "notes": "Attach Google Service Account credentials in n8n UI."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE leads SET last_synced_at = NOW() WHERE id = '{{$json.lead_id}}';"
+      },
+      "id": "node-mark-synced",
+      "name": "Mark Synced",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [940, 300]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [[{"node": "Fetch Unsynced Leads", "type": "main", "index": 0}]]
+    },
+    "Fetch Unsynced Leads": {
+      "main": [[{"node": "Upsert Google Sheet", "type": "main", "index": 0}]]
+    },
+    "Upsert Google Sheet": {
+      "main": [[{"node": "Mark Synced", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}

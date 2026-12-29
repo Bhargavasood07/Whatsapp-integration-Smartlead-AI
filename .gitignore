@@ -1,0 +1,35 @@
+# Secrets and environment
+.env
+.env.*
+!.env.example
+credentials/
+*.pem
+*.key
+
+# Private chat exports and customer data (NEVER commit)
+data/*
+!data/.gitkeep
+!data/sample_eval_questions.json
+backups/
+*.sql.gz
+*.sql.gpg
+*.txt.export
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Docker / OS / IDE
+n8n_data/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

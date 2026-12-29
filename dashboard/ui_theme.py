@@ -1,0 +1,582 @@
+"""Shared visual design system & components for O-Mission Crafting | SmartLead."""
+
+import html
+from typing import Any
+
+import streamlit as st
+
+CUSTOM_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+html, body, [class*="css"] {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+code, pre, .mono {
+    font-family: 'JetBrains Mono', monospace;
+}
+
+/* Main canvas subtle ambient gradient */
+[data-testid="stAppViewContainer"] {
+    background:
+        radial-gradient(900px 420px at 12% -5%, rgba(245, 158, 11, 0.08), transparent 60%),
+        radial-gradient(800px 400px at 88% 0%, rgba(16, 185, 129, 0.06), transparent 60%),
+        #0A0E17;
+}
+
+/* Clean top bar & hide deploy clutter while preserving sidebar toggle */
+#MainMenu {visibility: hidden;}
+footer {visibility: hidden;}
+[data-testid="stAppDeployButton"] {display: none;}
+header[data-testid="stHeader"] {
+    background: rgba(10, 14, 23, 0.72);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+}
+
+/* Main padding polish */
+.block-container,
+[data-testid="stMainBlockContainer"] {
+    padding-top: 2rem;
+    padding-bottom: 3rem;
+    max-width: 1380px !important;
+}
+
+/* Sidebar styling */
+[data-testid="stSidebar"] {
+    background: linear-gradient(180deg, #0F1623 0%, #0B101B 100%);
+    border-right: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.brand-box {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(217, 119, 6, 0.05));
+    border: 1px solid rgba(245, 158, 11, 0.30);
+    border-radius: 14px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+}
+.brand-title {
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #F8FAFC;
+    letter-spacing: -0.02em;
+    margin: 0;
+}
+.brand-sub {
+    font-size: 0.75rem;
+    color: #FBBF24;
+    font-weight: 600;
+    margin-top: 2px;
+}
+.status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: rgba(16, 185, 129, 0.14);
+    color: #34D399;
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    margin-top: 8px;
+}
+.status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #34D399;
+    box-shadow: 0 0 8px #34D399;
+}
+
+/* Hero header */
+.hero-card {
+    background: linear-gradient(135deg, rgba(17, 24, 39, 0.92), rgba(15, 23, 42, 0.75));
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 18px;
+    padding: 22px 26px;
+    margin-bottom: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+.hero-title {
+    font-size: 1.65rem;
+    font-weight: 800;
+    color: #F8FAFC;
+    letter-spacing: -0.025em;
+    margin: 0;
+}
+.hero-subtitle {
+    font-size: 0.9rem;
+    color: #94A3B8;
+    margin-top: 4px;
+}
+.hero-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+/* KPI Grid */
+.kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 20px;
+}
+@media (max-width: 900px) {
+    .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+@media (max-width: 520px) {
+    .kpi-grid {
+        grid-template-columns: 1fr;
+    }
+}
+.kpi-card {
+    background: rgba(17, 24, 39, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.15);
+    border-top: 3px solid var(--kpi-accent, #F59E0B);
+    border-radius: 14px;
+    padding: 16px 18px;
+    transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.kpi-card:hover {
+    transform: translateY(-2px);
+    border-color: rgba(248, 250, 252, 0.25);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+}
+.kpi-label {
+    font-size: 0.76rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #94A3B8;
+}
+.kpi-val {
+    font-size: 2rem;
+    font-weight: 800;
+    color: #F8FAFC;
+    line-height: 1.15;
+    margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+}
+.kpi-hint {
+    font-size: 0.78rem;
+    color: #CBD5E1;
+    margin-top: 6px;
+}
+
+/* Section panel */
+.panel-card {
+    background: rgba(17, 24, 39, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 16px;
+    padding: 18px 20px;
+    margin-bottom: 14px;
+}
+.panel-title {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: #F8FAFC;
+    margin: 0 0 10px 0;
+}
+
+/* Lead cards */
+.lead-card {
+    background: rgba(17, 24, 39, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 14px;
+    padding: 14px 18px;
+    margin-bottom: 10px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+.lead-card:hover {
+    border-color: rgba(245, 158, 11, 0.42);
+    background: rgba(22, 31, 48, 0.92);
+}
+.lead-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.lead-name {
+    font-size: 1rem;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+.lead-phone {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.78rem;
+    color: #94A3B8;
+    margin-left: 8px;
+}
+.lead-meta {
+    font-size: 0.84rem;
+    color: #CBD5E1;
+    margin-top: 6px;
+}
+.lead-notes {
+    font-size: 0.8rem;
+    color: #94A3B8;
+    margin-top: 6px;
+    padding-left: 10px;
+    border-left: 2px solid rgba(245, 158, 11, 0.45);
+}
+
+/* Badges & Keyword chips */
+.badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.73rem;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+}
+.b-hot { background: rgba(244, 63, 94, 0.16); color: #FDA4AF; border: 1px solid rgba(244, 63, 94, 0.4); }
+.b-warm { background: rgba(245, 158, 11, 0.16); color: #FCD34D; border: 1px solid rgba(245, 158, 11, 0.4); }
+.b-cold { background: rgba(56, 189, 248, 0.14); color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.35); }
+.b-pos { background: rgba(16, 185, 129, 0.15); color: #6EE7B7; border: 1px solid rgba(16, 185, 129, 0.35); }
+.b-neg { background: rgba(239, 68, 68, 0.16); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.38); }
+.b-urg { background: rgba(249, 115, 22, 0.18); color: #FDBA74; border: 1px solid rgba(249, 115, 22, 0.45); }
+.b-neu { background: rgba(148, 163, 184, 0.14); color: #CBD5E1; border: 1px solid rgba(148, 163, 184, 0.28); }
+.b-brand { background: rgba(245, 158, 11, 0.14); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }
+
+.kw-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+.kw-chip {
+    background: rgba(30, 41, 59, 0.9);
+    color: #CBD5E1;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 0.72rem;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+/* WhatsApp-style Chat Timeline */
+.chat-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: rgba(11, 16, 27, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 16px;
+    padding: 16px;
+}
+.msg-row-in {
+    display: flex;
+    justify-content: flex-start;
+}
+.msg-row-out {
+    display: flex;
+    justify-content: flex-end;
+}
+.bubble-in {
+    max-width: 82%;
+    background: #1E293B;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: #F8FAFC;
+    border-radius: 4px 16px 16px 16px;
+    padding: 11px 14px;
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+.bubble-out {
+    max-width: 82%;
+    background: linear-gradient(135deg, #064E3B, #065F46);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    color: #ECFDF5;
+    border-radius: 16px 4px 16px 16px;
+    padding: 11px 14px;
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+.msg-meta {
+    font-size: 0.72rem;
+    color: #94A3B8;
+    margin-top: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+/* Login box polish */
+.login-hero {
+    text-align: center;
+    padding: 22px 16px 8px 16px;
+}
+.login-emblem {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 54px;
+    height: 54px;
+    border-radius: 16px;
+    background: linear-gradient(135deg, #F59E0B, #D97706);
+    color: #0A0E17;
+    font-weight: 800;
+    font-size: 1.25rem;
+    box-shadow: 0 10px 26px rgba(245, 158, 11, 0.28);
+    margin-bottom: 12px;
+}
+
+/* Buttons & inputs polish */
+div[data-testid="stForm"] {
+    background: rgba(17, 24, 39, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 16px;
+    padding: 18px 20px;
+}
+.stTabs [data-baseweb="tab-list"] {
+    gap: 8px;
+}
+.stTabs [data-baseweb="tab"] {
+    border-radius: 10px;
+    padding: 8px 16px;
+    background: rgba(17, 24, 39, 0.7);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+}
+.stTabs [aria-selected="true"] {
+    background: rgba(245, 158, 11, 0.16) !important;
+    border-color: rgba(245, 158, 11, 0.45) !important;
+    color: #FCD34D !important;
+}
+</style>
+"""
+
+
+def esc(val: Any) -> str:
+    return html.escape("" if val is None else str(val))
+
+
+def score_badge(score: str) -> str:
+    s = (score or "Cold").strip()
+    if s == "Hot":
+        return '<span class="badge b-hot">🔥 Hot</span>'
+    if s == "Warm":
+        return '<span class="badge b-warm">🌤️ Warm</span>'
+    return '<span class="badge b-cold">❄️ Cold</span>'
+
+
+def sentiment_badge(sentiment: str | None) -> str:
+    s = (sentiment or "neutral").lower()
+    cls = {
+        "positive": "b-pos",
+        "negative": "b-neg",
+        "urgent": "b-urg",
+    }.get(s, "b-neu")
+    return f'<span class="badge {cls}">{esc(s.title())}</span>'
+
+
+def stage_badge(stage: str | None) -> str:
+    s = (stage or "Interested").strip()
+    cls = {
+        "Converted": "b-pos",
+        "Negotiating": "b-warm",
+        "Lost": "b-neg",
+    }.get(s, "b-cold")
+    return f'<span class="badge {cls}">{esc(s)}</span>'
+
+
+def status_badge(status: str | None) -> str:
+    s = (status or "pending").lower()
+    cls = {
+        "completed": "b-pos",
+        "scheduled": "b-cold",
+        "overdue": "b-neg",
+    }.get(s, "b-warm")
+    return f'<span class="badge {cls}">{esc(s.title())}</span>'
+
+
+def keyword_pills(keywords: list[str] | None) -> str:
+    if not keywords:
+        return ""
+    chips = "".join(f'<span class="kw-chip">#{esc(k)}</span>' for k in keywords[:8])
+    return f'<div class="kw-row">{chips}</div>'
+
+
+def inject_css() -> None:
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+
+def setup_page(title: str, icon: str = "✨") -> None:
+    st.set_page_config(
+        page_title=f"{title} · O-Mission Crafting",
+        page_icon=icon,
+        layout="wide",
+    )
+    inject_css()
+
+
+def clean_html(raw: str) -> str:
+    """Strip indentation and blank lines so Markdown never turns HTML into a code block."""
+    return "".join(line.strip() for line in raw.splitlines() if line.strip())
+
+
+def render_sidebar(health: dict[str, Any] | None = None) -> None:
+    with st.sidebar:
+        observe = (health or {}).get("observe_only_mode", True)
+        auto_send = (health or {}).get("auto_send_enabled", False)
+        db_ok = (health or {}).get("db", "ok") == "ok"
+        mode_text = (
+            "Listening Only"
+            if observe
+            else ("Auto-Reply Active" if auto_send else "Ask Before Sending")
+        )
+        db_text = "PostgreSQL Connected" if db_ok else "DB Offline"
+
+        st.markdown(
+            clean_html(
+                f"""
+                <div class="brand-box">
+                    <div class="brand-title">O-Mission Crafting</div>
+                    <div class="brand-sub">SmartLead · WhatsApp AI</div>
+                    <div class="status-pill"><span class="status-dot"></span>{esc(mode_text)}</div>
+                    <div style="font-size:0.72rem;color:#94A3B8;margin-top:6px;">● {esc(db_text)}</div>
+                </div>
+                """
+            ),
+            unsafe_allow_html=True,
+        )
+
+        if st.session_state.get("token"):
+            owner = esc(st.session_state.get("owner_email", "owner"))
+            st.caption(f"Signed in: `{owner}`")
+            if st.button("Sign Out", width="stretch"):
+                st.session_state.clear()
+                st.rerun()
+
+
+def render_hero(title: str, subtitle: str, badges_html: str = "") -> None:
+    st.markdown(
+        clean_html(
+            f"""
+            <div class="hero-card">
+                <div>
+                    <h1 class="hero-title">{esc(title)}</h1>
+                    <div class="hero-subtitle">{esc(subtitle)}</div>
+                </div>
+                <div class="hero-badges">{badges_html}</div>
+            </div>
+            """
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def render_kpi_cards(cards: list[dict[str, Any]]) -> None:
+    html_cards = []
+    for c in cards:
+        accent = c.get("accent", "#F59E0B")
+        html_cards.append(
+            clean_html(
+                f"""
+                <div class="kpi-card" style="--kpi-accent:{accent};">
+                    <div class="kpi-label">{esc(c['label'])}</div>
+                    <div class="kpi-val">{esc(c['value'])}</div>
+                    <div class="kpi-hint">{esc(c.get('hint', ''))}</div>
+                </div>
+                """
+            )
+        )
+    st.markdown(f'<div class="kpi-grid">{"".join(html_cards)}</div>', unsafe_allow_html=True)
+
+
+def render_lead_card(lead: dict[str, Any]) -> None:
+    name = esc(lead.get("name") or lead.get("phone"))
+    phone = esc(lead.get("phone"))
+    interest = esc(lead.get("product_interest") or "General inquiry")
+    intent = esc(lead.get("latest_intent") or "-")
+    msgs = int(lead.get("message_count") or 0)
+    plan = esc(lead.get("followup_plan") or "Long-Term Nurturing")
+    notes = lead.get("notes")
+    notes_html = f'<div class="lead-notes">{esc(notes)}</div>' if notes else ""
+    kws_html = keyword_pills(lead.get("keywords"))
+
+    badges = " ".join(
+        [
+            score_badge(lead.get("score", "Cold")),
+            stage_badge(lead.get("stage", "Interested")),
+            sentiment_badge(lead.get("latest_sentiment")),
+            status_badge(lead.get("followup_status")),
+        ]
+    )
+
+    st.markdown(
+        clean_html(
+            f"""
+            <div class="lead-card">
+                <div class="lead-top">
+                    <div><span class="lead-name">{name}</span><span class="lead-phone">{phone}</span></div>
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;">{badges}</div>
+                </div>
+                <div class="lead-meta">
+                    <strong>Interest:</strong> {interest} &nbsp;·&nbsp;
+                    <strong>Intent:</strong> <code>{intent}</code> &nbsp;·&nbsp;
+                    <strong>Msgs:</strong> {msgs} &nbsp;·&nbsp;
+                    <strong>Track:</strong> {plan}
+                </div>
+                {kws_html}
+                {notes_html}
+            </div>
+            """
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def render_chat_timeline(messages: list[dict[str, Any]]) -> None:
+    if not messages:
+        st.info("No messages recorded in this conversation yet.")
+        return
+
+    chunks: list[str] = ['<div class="chat-wrap">']
+    for m in messages:
+        is_in = m.get("direction") == "inbound"
+        row_cls = "msg-row-in" if is_in else "msg-row-out"
+        bubble_cls = "bubble-in" if is_in else "bubble-out"
+        who = "Customer" if is_in else "Owner · Manual WhatsApp"
+        ts = str(m.get("sent_at") or "")[:19].replace("T", " ")
+        body = esc(m.get("body") or "").replace("\n", "<br/>")
+
+        tags = ""
+        if m.get("intent"):
+            tags += f' <span class="badge b-brand">{esc(m["intent"])}</span>'
+        if m.get("sentiment"):
+            tags += f' {sentiment_badge(m["sentiment"])}'
+        kws = keyword_pills(m.get("keywords"))
+
+        chunks.append(
+            clean_html(
+                f"""
+                <div class="{row_cls}">
+                    <div class="{bubble_cls}">
+                        <div>{body}</div>
+                        {kws}
+                        <div class="msg-meta">
+                            <span>{esc(who)}</span> · <span>{esc(ts)}</span>{tags}
+                        </div>
+                    </div>
+                </div>
+                """
+            )
+        )
+    chunks.append("</div>")
+    st.markdown("".join(chunks), unsafe_allow_html=True)

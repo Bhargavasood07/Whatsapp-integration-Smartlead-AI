@@ -1,0 +1,49 @@
+{
+  "name": "O-Mission Crafting — Weekly Lead Summary Report",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {"interval": [{"field": "cronExpression", "expression": "0 9 * * 1"}]}
+      },
+      "id": "wk-cron",
+      "name": "Every Monday 9 AM IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COUNT(*)::int AS total_leads, COUNT(*) FILTER (WHERE score='Hot')::int AS hot_leads, COUNT(*) FILTER (WHERE score='Warm')::int AS warm_leads, COUNT(*) FILTER (WHERE score='Cold')::int AS cold_leads, COUNT(*) FILTER (WHERE stage='Converted')::int AS converted_leads, COUNT(*) FILTER (WHERE stage='Negotiating')::int AS negotiating_leads FROM leads WHERE updated_at >= NOW() - INTERVAL '7 days';"
+      },
+      "id": "wk-pg-metrics",
+      "name": "Aggregate Weekly Lead Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.OWNER_EMAIL }}",
+        "subject": "O-Mission Crafting SmartLead — Weekly Pipeline Summary",
+        "text": "=Weekly Lead Pipeline (Last 7 Days):\n- Total Active Leads: {{ $json.total_leads }}\n- Hot Leads (Priority): {{ $json.hot_leads }}\n- Warm Leads: {{ $json.warm_leads }}\n- Cold Leads: {{ $json.cold_leads }}\n- Negotiating: {{ $json.negotiating_leads }}\n- Converted: {{ $json.converted_leads }}"
+      },
+      "id": "wk-email-owner",
+      "name": "Email Weekly Summary",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [700, 300]
+    }
+  ],
+  "connections": {
+    "Every Monday 9 AM IST": {
+      "main": [[{"node": "Aggregate Weekly Lead Metrics", "type": "main", "index": 0}]]
+    },
+    "Aggregate Weekly Lead Metrics": {
+      "main": [[{"node": "Email Weekly Summary", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}

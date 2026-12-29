@@ -1,0 +1,159 @@
+import hashlib
+import hmac
+import json
+import time
+from contextlib import asynccontextmanager
+
+from fastapi.testclient import TestClient
+
+from app.auth import create_access_token, hash_password
+from app.config import settings
+from app.main import app
+
+
+class _FakeCursor:
+    def __init__(self, executed: list):
+        self.executed = executed
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+
+    async def fetchall(self):
+        return []
+
+    async def fetchone(self):
+        return None
+
+
+class _FakeConn:
+    def __init__(self, executed: list):
+        self.executed = executed
+
+    def cursor(self):
+        return _FakeCursor(self.executed)
+
+    async def commit(self):
+        pass
+
+
+def test_health_endpoint():
+    with TestClient(app) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert "observe_only_mode" in body
+    assert "auto_send_enabled" in body
+    assert body["model"] == settings.gemini_model
+
+
+def test_protected_routes_require_jwt():
+    with TestClient(app) as client:
+        assert client.get("/analytics/summary").status_code == 401
+        assert client.get("/automation/status").status_code == 401
+        assert client.get("/drafts").status_code == 401
+        assert client.get("/chats").status_code == 401
+        assert client.get("/leads").status_code == 401
+        assert client.get("/knowledge").status_code == 401
+
+
+def test_login_with_hashed_password(monkeypatch):
+    pw = "SuperSecret#2026"
+    monkeypatch.setattr(settings, "owner_email", "owner@omission.in")
+    monkeypatch.setattr(settings, "owner_password_hash", hash_password(pw))
+
+    with TestClient(app) as client:
+        bad = client.post("/auth/login", json={"email": "owner@omission.in", "password": "wrong"})
+        assert bad.status_code == 401
+        ok = client.post("/auth/login", json={"email": "owner@omission.in", "password": pw})
+        assert ok.status_code == 200
+        assert ok.json()["token_type"] == "bearer"
+        assert ok.json()["access_token"]
+
+
+def test_webhook_rejects_bad_sig_and_queues_valid_event(monkeypatch):
+    secret = "whsec_test_abc"
+    monkeypatch.setattr(settings, "ycloud_webhook_secret", secret)
+
+    executed: list = []
+
+    @asynccontextmanager
+    async def _fake_conn():
+        yield _FakeConn(executed)
+
+    from app.api import webhooks as wh_mod
+
+    monkeypatch.setattr(wh_mod.pool, "connection", _fake_conn)
+
+    payload = json.dumps(
+        {
+            "id": "evt_1001",
+            "type": "whatsapp.inbound_message.received",
+            "whatsappInboundMessage": {"from": "+919999999999", "type": "text", "text": {"body": "Hi"}},
+        }
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        r_bad = client.post(
+            "/webhooks/ycloud",
+            content=payload,
+            headers={"Content-Type": "application/json", "YCloud-Signature": "t=1,s=bad"},
+        )
+        assert r_bad.status_code == 401
+
+        ts = str(int(time.time()))
+        sig = hmac.new(secret.encode(), ts.encode() + b"." + payload, hashlib.sha256).hexdigest()
+        r_ok = client.post(
+            "/webhooks/ycloud",
+            content=payload,
+            headers={"Content-Type": "application/json", "YCloud-Signature": f"t={ts},s={sig}"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json() == {"status": "ok"}
+
+    assert len(executed) == 1
+    assert "on conflict (id) do nothing" in executed[0][0].lower()
+    assert "insert into jobs" in executed[0][0].lower()
+    assert executed[0][1][0] == "evt_1001"
+
+
+def test_jwt_allows_authenticated_list_drafts(monkeypatch):
+    executed: list = []
+
+    @asynccontextmanager
+    async def _fake_conn():
+        yield _FakeConn(executed)
+
+    from app.api import drafts as drafts_mod
+
+    monkeypatch.setattr(drafts_mod.pool, "connection", _fake_conn)
+    token, _ = create_access_token(settings.owner_email)
+
+    with TestClient(app) as client:
+        resp = client.get("/drafts", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 200
+    assert resp.json() == {"items": [], "count": 0}
+
+
+def test_automation_mode_switch_roundtrip(monkeypatch):
+    monkeypatch.setattr(settings, "observe_only_mode", True)
+    monkeypatch.setattr(settings, "auto_send_enabled", False)
+    token, _ = create_access_token(settings.owner_email)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with TestClient(app) as client:
+        r1 = client.post("/automation/mode", headers=headers, json={"mode": "hybrid"})
+        assert r1.status_code == 200
+        assert r1.json()["observe_only_mode"] is False
+        assert r1.json()["auto_send_enabled"] is True
+
+        r2 = client.post("/automation/mode", headers=headers, json={"mode": "observe"})
+        assert r2.status_code == 200
+        assert r2.json()["observe_only_mode"] is True
+        assert r2.json()["auto_send_enabled"] is False

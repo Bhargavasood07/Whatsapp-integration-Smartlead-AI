@@ -1,0 +1,50 @@
+{
+  "name": "WA-SmartLead - Follow-ups (Warm & Cold)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {"interval": [{"field": "hours", "hoursInterval": 1}]}
+      },
+      "id": "node-schedule-followup",
+      "name": "Hourly Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT l.id, c.phone, c.name, l.score, l.stage, l.product_interest, l.next_followup_at, c.opted_in_marketing FROM leads l JOIN contacts c ON c.id = l.contact_id WHERE c.opted_out = FALSE AND l.stage NOT IN ('Converted', 'Lost') AND l.next_followup_at <= NOW() AND (l.score = 'Warm' OR (l.score = 'Cold' AND c.opted_in_marketing = TRUE)) ORDER BY l.next_followup_at ASC LIMIT 25;"
+      },
+      "id": "node-pg-due",
+      "name": "Query Due Leads",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300],
+      "notes": "Connect Supabase Postgres credential in n8n. Never auto-send Cold follow-ups without opted_in_marketing=true and an approved template."
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{$env.ALERT_FROM_EMAIL}}",
+        "toEmail": "={{$env.OWNER_EMAIL}}",
+        "subject": "=Follow-up Due: {{$json.name || $json.phone}} ({{$json.score}})",
+        "text": "=Lead {{$json.name || $json.phone}} ({{$json.score}} / {{$json.stage}}) is due for follow-up.\nProduct interest: {{$json.product_interest}}\nDue at: {{$json.next_followup_at}}"
+      },
+      "id": "node-notify-owner",
+      "name": "Remind Owner",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [700, 300]
+    }
+  ],
+  "connections": {
+    "Hourly Trigger": {
+      "main": [[{"node": "Query Due Leads", "type": "main", "index": 0}]]
+    },
+    "Query Due Leads": {
+      "main": [[{"node": "Remind Owner", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}
