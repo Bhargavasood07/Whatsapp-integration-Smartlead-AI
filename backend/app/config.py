@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     ycloud_signature_tolerance_seconds: int = 300
     wa_business_number: str = ""
 
+    # Single-user lock
+    target_lead_phone: str = ""
+    target_lead_name: str = ""
+
     # Gemini
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.1-flash-lite"
@@ -46,6 +50,8 @@ class Settings(BaseSettings):
     # Hybrid reply rules & safety limits
     # MVP default: observe_only_mode=True (manual WhatsApp chat remains manual; zero AI sending)
     observe_only_mode: bool = True
+    manual_chat_only: bool = True
+    analysis_debounce_seconds: int = 30
     auto_send_enabled: bool = False
     auto_send_threshold: float = 0.8
     human_pause_hours: int = 12
