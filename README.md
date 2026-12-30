@@ -66,7 +66,8 @@ source .venv/bin/activate
 
 pip install -r backend/requirements.txt
 cp .env.example .env
-# Fill in your keys in .env (keep AUTO_SEND_ENABLED=false for the first 2 weeks!)
+# Set TARGET_LEAD_PHONE to the customer's E.164 WhatsApp number and configure YCloud, Supabase and GEMINI_API_KEY credentials.
+# Keep MANUAL_CHAT_ONLY=true and OBSERVE_ONLY_MODE=true for this manual-analysis setup.
 ```
 
 ### Generate an Owner Password Hash (recommended over plaintext)
@@ -108,12 +109,10 @@ pytest -v
    ```bash
    docker compose -f infra/docker-compose.yml --env-file .env up -d --build
    ```
-5. Subscribe YCloud webhooks **before** connecting coexistence:
+5. Subscribe these YCloud webhooks **before** connecting coexistence (the single-lead filter intentionally ignores other event types):
    - `whatsapp.inbound_message.received`
    - `whatsapp.smb.history`
    - `whatsapp.smb.message.echoes`
-   - `whatsapp.smb.app.state.sync`
-   - `whatsapp.message.updated`
 6. Import the JSON workflows from `automation/` into n8n and attach your Supabase Postgres, Google Sheets Service Account, and SMTP credentials.
 7. Schedule nightly encrypted backups (Supabase Free has a 500 MB DB limit):
    ```cron
