@@ -64,52 +64,38 @@ async def _upsert_contact(conn: Any, phone: str, name: str | None = None) -> str
     return str(row["id"])
 
 
-async def handle_history_event(conn: Any, raw_event: dict[str, Any], business_number: str) -> int:
-    """Import one-to-one messages from `whatsapp.smb.history` without triggering replies."""
-    history = (
-        raw_event.get("whatsappSmbHistory")
-        or raw_event.get("history")
-        or raw_event.get("data")
-        or {}
-    )
-    threads = history.get("threads") or []
-    # Also support flat messages list if YCloud delivers a flat payload variant
-    flat_messages = history.get("messages") or []
-    if not threads and flat_messages:
-        threads = [{"messages": flat_messages}]
+async def handle_history_event(conn: Any, raw_event: dict[str, Any]) -> str | None:
+    """Store one `whatsapp.smb.history` message without triggering replies.
 
-    imported = 0
+    Returns the contact ID if a new message was stored, else None.
+    """
+    if msg := raw_event.get("whatsappInboundMessage"):
+        direction, customer_phone = "inbound", str(msg.get("from") or "")
+    elif msg := raw_event.get("whatsappMessage"):
+        direction, customer_phone = "outbound", str(msg.get("to") or "")
+    else:
+        return None  # progress-only chunk
+    wamid = msg.get("wamid") or msg.get("id")
+    if not customer_phone or "@g.us" in customer_phone or not wamid:
+        return None
+
+    body, msg_type = _extract_body(msg)
+    sent_at = _parse_ts(msg.get("sendTime") or msg.get("createTime"))
+    name = (msg.get("customerProfile") or {}).get("name") if direction == "inbound" else None
+    contact_id = await _upsert_contact(conn, customer_phone, name)
+
     async with conn.cursor() as cur:
-        for thread in threads:
-            for msg in thread.get("messages") or []:
-                from_num = str(msg.get("from") or "")
-                to_num = str(msg.get("to") or "")
-                if not from_num and not to_num:
-                    continue
-                is_outbound = bool(business_number and from_num == business_number)
-                customer_phone = to_num if is_outbound else from_num
-                if not customer_phone or "@g.us" in customer_phone:
-                    # Skip group chats per coexistence history limits
-                    continue
-                direction = "outbound" if is_outbound else "inbound"
-                wamid = msg.get("wamid") or msg.get("id")
-                body, msg_type = _extract_body(msg)
-                sent_at = _parse_ts(msg.get("timestamp") or msg.get("createTime"))
-                contact_id = await _upsert_contact(conn, customer_phone)
-
-                await cur.execute(
-                    """
-                    INSERT INTO messages (wamid, contact_id, direction, source, body, raw_type, sent_at)
-                    VALUES (%s, %s, %s, 'history', %s, %s, %s)
-                    ON CONFLICT (wamid) DO NOTHING
-                    """,
-                    (wamid, contact_id, direction, body, msg_type, sent_at),
-                )
-                if cur.rowcount:
-                    imported += 1
-
-    logger.info("Imported %d historical WhatsApp messages (no replies triggered).", imported)
-    return imported
+        await cur.execute(
+            """
+            INSERT INTO messages (wamid, contact_id, direction, source, body, raw_type, sent_at)
+            VALUES (%s, %s, %s, 'history', %s, %s, %s)
+            ON CONFLICT (wamid) DO NOTHING
+            RETURNING id
+            """,
+            (wamid, contact_id, direction, body, msg_type, sent_at),
+        )
+        inserted = await cur.fetchone()
+    return contact_id if inserted else None
 
 
 async def handle_app_state_sync(conn: Any, raw_event: dict[str, Any]) -> int:

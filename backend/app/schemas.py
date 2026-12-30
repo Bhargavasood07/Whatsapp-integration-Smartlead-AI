@@ -55,6 +55,23 @@ class GeminiAnalysis(BaseModel):
     used_fact_ids: list[str] = Field(default_factory=list)
 
 
+class MarketingAnalysis(BaseModel):
+    """Marketing filter + text analysis for a recent thread."""
+
+    is_marketing: bool
+    intent: IntentType = "other"
+    sentiment: SentimentType = "neutral"
+    product_interest: str | None = None
+    urgency: Literal["low", "medium", "high"] = "low"
+    quantity: str | None = None
+    target_date: str | None = None
+    asks_price: bool = False
+    asks_customisation: bool = False
+    asks_to_order_or_pay: bool = False
+    keywords: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
 # API Request / Response schemas
 class LoginRequest(BaseModel):
     email: str

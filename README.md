@@ -7,12 +7,31 @@ Hybrid WhatsApp Business AI assistant implementing the **WA-SmartLead AI Final I
 ## Architecture
 
 - **FastAPI (`backend/app/main.py`)**: Verifies `YCloud-Signature` HMAC-SHA256 on the raw body, stores events + queues jobs atomically in Postgres (`events` + `jobs`), serves authenticated API routes for approvals, inbox, leads, and knowledge base.
-- **Background Worker (`backend/app/workers/message_worker.py`)**: Postgres job queue worker (`FOR UPDATE SKIP LOCKED`, no Redis needed). Handles live inbound messages, coexistence history sync (never replies), phone-app echoes (pauses bot for 12h), contact sync, and delivery updates.
+- **Background Worker (`backend/app/workers/message_worker.py`)**: Postgres job queue worker (`FOR UPDATE SKIP LOCKED`, no Redis needed). Handles inbound messages, coexistence history and owner echoes, then debounces the latest thread before marketing analysis and lead updates.
 - **Hybrid Rule Engine (`backend/app/services/rules.py`)**: Deterministic code rules decide `skip`, `alert_owner`, `template_draft`, `send`, or `draft`. Starts in **draft-only mode** (`AUTO_SEND_ENABLED=false`).
-- **Lead Scoring (`backend/app/services/scoring.py`)**: Deterministic Python scoring (`Hot` / `Warm` / `Cold`).
+- **Lead Scoring (`backend/app/services/scoring.py`)**: Gemini classifies the latest thread as business-related or casual, extracts intent, sentiment, urgency and requirements, then deterministic Python rules score leads (`Hot` / `Warm` / `Cold`).
 - **Supabase + pgvector (`database/migrations/001_initial_schema.sql`)**: Source of truth for contacts, messages (never overwritten), leads, drafts, approved facts (`vector(768)`), customer memory, events, jobs, and auto-reply logs.
 - **Streamlit Dashboard (`dashboard/`)**: Owner login, Approvals, Inbox (with Pause/Resume), Leads CRM, and Knowledge Base editor.
 - **n8n Workflows (`automation/*.json`)**: Owner alerts, follow-up reminders, Google Sheets CRM sync, and daily digest.
+
+## Single-lead manual-analysis mode
+
+Set these values in .env for the single-customer workflow:
+
+```dotenv
+TARGET_LEAD_PHONE=+91XXXXXXXXXX
+TARGET_LEAD_NAME=
+MANUAL_CHAT_ONLY=true
+OBSERVE_ONLY_MODE=true
+AUTO_SEND_ENABLED=false
+ANALYSIS_DEBOUNCE_SECONDS=30
+GEMINI_API_KEY=your_gemini_api_key
+```
+
+- TARGET_LEAD_PHONE must be the customer's full international WhatsApp number (E.164 format), not the O-Mission business number. Only inbound messages, phone-app echoes and history events for this number are accepted; other message events are acknowledged and ignored. A phone number is strongly recommended; profile-name-only matching cannot reliably associate outbound echoes.
+- After the quiet period, Gemini analyses the latest messages in English, Hindi or Hinglish. Casual/personal conversations are excluded from marketing leads. Business conversations update intent, sentiment, urgency, keywords, product interest, quantity, target date, lead score and follow-up time.
+- MANUAL_CHAT_ONLY=true is a backend hard lock. It blocks the worker send job, direct WhatsApp send API, draft approval sends and dashboard automation modes other than observe. The app analyses and displays the lead, but does not send WhatsApp messages.
+- A real GEMINI_API_KEY is required for production AI classification. LOCAL_DEMO_MODE=true is only a deterministic local fallback and is not the production AI classifier.
 
 ## Repository Structure
 
@@ -28,7 +47,7 @@ wa-smartlead-ai/
 │   └── Dockerfile
 ├── dashboard/           app.py, api_client.py, pages/
 ├── automation/          followups.json, owner_alerts.json, sheets_sync.json, daily_report.json
-├── database/migrations/ 001_initial_schema.sql, 002_seed_knowledge.sql
+├── database/migrations/ 001_initial_schema.sql … 005_marketing_insights.sql
 ├── knowledge_base/      faq.md, pricing_policy.md, escalation_policy.md
 ├── scripts/             import_export_txt.py, seed_knowledge.py, run_eval.py, backup.sh
 ├── data/                (gitignored chat exports + sample_eval_questions.json)
@@ -56,9 +75,12 @@ python -c "import sys; sys.path.insert(0,'backend'); from app.auth import hash_p
 ```
 
 ### Run Database Migrations
-Run in Supabase SQL Editor (in order):
+Run every migration in Supabase SQL Editor, in order:
 1. `database/migrations/001_initial_schema.sql`
 2. `database/migrations/002_seed_knowledge.sql`
+3. `database/migrations/003_mvp_observe_only.sql`
+4. `database/migrations/004_automation_settings.sql`
+5. `database/migrations/005_marketing_insights.sql`
 
 ### Run Locally
 ```bash

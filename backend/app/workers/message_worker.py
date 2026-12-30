@@ -17,7 +17,7 @@ from typing import Any
 from app.config import settings
 from app.db import pool
 from app.logging_utils import configure_logging
-from app.schemas import GeminiAnalysis, LeadDetails
+from app.schemas import GeminiAnalysis, LeadDetails, MarketingAnalysis
 from app.services.gemini import gemini_service
 from app.services.memory import (
     get_customer_memory,
@@ -28,7 +28,11 @@ from app.services.memory import (
 )
 from app.services.rules import decide
 from app.services.runtime_mode import get_runtime_mode
-from app.services.scoring import compute_lead_score, followup_plan_for
+from app.services.scoring import (
+    compute_lead_score,
+    compute_marketing_score,
+    followup_plan_for,
+)
 from app.services.sheets import notify_n8n
 from app.services.takeover import (
     is_chat_paused,
@@ -55,6 +59,22 @@ async def _enqueue_job(conn: Any, job_type: str, payload: dict[str, Any], delay_
             "INSERT INTO jobs (type, payload, run_at) VALUES (%s, %s::jsonb, %s)",
             (job_type, json.dumps(payload), run_at),
         )
+
+
+async def _enqueue_analysis(conn: Any, contact_id: str) -> None:
+    """Debounce: keep a single pending analysis per contact, pushed back on each new message."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "DELETE FROM jobs WHERE type = 'analyze_marketing' AND status = 'pending' "
+            "AND payload->>'contact_id' = %s",
+            (contact_id,),
+        )
+    await _enqueue_job(
+        conn,
+        "analyze_marketing",
+        {"contact_id": contact_id},
+        delay_seconds=settings.analysis_debounce_seconds,
+    )
 
 
 async def _claim_next_job(conn: Any) -> dict[str, Any] | None:
@@ -259,6 +279,14 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
 
         message_id = str(inserted["id"])
 
+    _, observe_only, _ = await get_runtime_mode(conn)
+
+    # Manual chat: analyse only. The lead row is created by the analysis, if it is marketing.
+    if settings.manual_chat_only or observe_only:
+        await _enqueue_analysis(conn, contact_id)
+        return
+
+    async with conn.cursor() as cur:
         await cur.execute(
             """
             INSERT INTO leads (contact_id, source, message_count, inbound_count, last_interaction_at)
@@ -272,13 +300,11 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
             (contact_id, sent_at, sent_at, sent_at),
         )
 
-    _, observe_only, _ = await get_runtime_mode(conn)
-
-    if (opted_out_now or contact["opted_out"]) and not observe_only:
+    if opted_out_now or contact["opted_out"]:
         logger.info("Skipping AI reply for opted-out contact.")
         return
 
-    if not observe_only and is_chat_paused(contact["bot_paused_until"]):
+    if is_chat_paused(contact["bot_paused_until"]):
         logger.info("Skipping AI reply because chat is paused (human takeover).")
         return
 
@@ -291,13 +317,14 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
 
 async def _handle_echo(conn: Any, raw_event: dict[str, Any]) -> None:
     """Owner replied from the WhatsApp Business phone app."""
-    msg = raw_event.get("whatsappSmbMessageEcho") or raw_event.get("data") or {}
+    msg = raw_event.get("whatsappMessage") or raw_event.get("data") or {}
     to_phone = str(msg.get("to") or "")
     if not to_phone:
+        logger.warning("Echo webhook missing 'to' field")
         return
     wamid = msg.get("wamid") or msg.get("id")
     body, msg_type = _extract_body(msg)
-    sent_at = _parse_ts(msg.get("sendTime") or msg.get("timestamp"))
+    sent_at = _parse_ts(msg.get("sendTime") or msg.get("createTime"))
     contact_id = await _upsert_contact(conn, to_phone)
 
     async with conn.cursor() as cur:
@@ -310,29 +337,17 @@ async def _handle_echo(conn: Any, raw_event: dict[str, Any]) -> None:
             """,
             (wamid, contact_id, body, msg_type, sent_at),
         )
-        inserted = await cur.fetchone()
-        if inserted is not None:
-            await cur.execute(
-                """
-                INSERT INTO leads (contact_id, source, message_count, outbound_count, last_interaction_at)
-                VALUES (%s, 'whatsapp', 1, 1, %s)
-                ON CONFLICT (contact_id) DO UPDATE SET
-                    message_count = leads.message_count + 1,
-                    outbound_count = leads.outbound_count + 1,
-                    last_interaction_at = GREATEST(COALESCE(leads.last_interaction_at, %s), %s),
-                    updated_at = NOW()
-                """,
-                (contact_id, sent_at, sent_at, sent_at),
-            )
+        if await cur.fetchone() is None:
+            return
 
         _, observe_only, _ = await get_runtime_mode(conn)
         if not observe_only:
-            until = pause_until()
             await cur.execute(
                 "UPDATE contacts SET bot_paused_until = %s WHERE id = %s",
-                (until, contact_id),
+                (pause_until(), contact_id),
             )
-    logger.info("Recorded outgoing manual chat echo from WhatsApp app.")
+    await _enqueue_analysis(conn, contact_id)
+    logger.info("Recorded manual reply; analysis queued.")
 
 
 async def _handle_message_updated(conn: Any, raw_event: dict[str, Any]) -> None:
@@ -365,7 +380,8 @@ async def _process_route_event(conn: Any, payload: dict[str, Any]) -> None:
     if event_type == "whatsapp.inbound_message.received":
         await _handle_inbound(conn, raw_event)
     elif event_type == "whatsapp.smb.history":
-        await handle_history_event(conn, raw_event, settings.wa_business_number)
+        if contact_id := await handle_history_event(conn, raw_event):
+            await _enqueue_analysis(conn, contact_id)
     elif event_type == "whatsapp.smb.message.echoes":
         await _handle_echo(conn, raw_event)
     elif event_type == "whatsapp.smb.app.state.sync":
@@ -580,10 +596,140 @@ async def _process_generate_reply(conn: Any, payload: dict[str, Any]) -> None:
         )
 
 
+def _demo_marketing_analysis(text: str) -> MarketingAnalysis:
+    """LOCAL_DEMO_MODE fallback when no Gemini key is set."""
+    words = ("price", "cost", "quote", "order", "box", "hamper", "custom", "deliver", "pay", "upi", "bulk")
+    if not any(w in text.lower() for w in words):
+        return MarketingAnalysis(is_marketing=False)
+    demo = _demo_text_analysis(text)
+    ld = demo.lead_details
+    return MarketingAnalysis(
+        is_marketing=True,
+        intent=demo.intent,
+        sentiment=demo.sentiment,
+        product_interest=ld.product_interest,
+        quantity=ld.quantity,
+        target_date=ld.target_date,
+        asks_price=ld.asks_price,
+        asks_customisation=ld.asks_customisation,
+        asks_to_order_or_pay=ld.asks_to_order_or_pay,
+        keywords=demo.keywords,
+        summary=ld.summary,
+    )
+
+
+async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None:
+    contact_id = payload["contact_id"]
+    thread = await get_recent_messages(conn, contact_id, limit=12)
+    customer = [m["body"] for m in thread if m["direction"] == "inbound"]
+    if not customer:
+        return  # owner-only messages are not a lead
+
+    if settings.gemini_api_key:
+        analysis = await gemini_service.classify_thread(thread)
+    elif settings.local_demo_mode:
+        analysis = _demo_marketing_analysis("\n".join(m["body"] for m in thread[-4:]))
+    else:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    # Step A: casual or personal chat stops here; nothing is written.
+    if not analysis.is_marketing:
+        logger.info("Thread is not marketing; lead left unchanged.")
+        return
+
+    # Keyword rules look at the last few customer messages, not the whole history.
+    score, next_followup_at = compute_marketing_score(analysis, "\n".join(customer[-3:]))
+
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT score FROM leads WHERE contact_id = %s", (contact_id,))
+        before = await cur.fetchone()
+
+        # Score only ratchets up (Cold -> Warm -> Hot), as in the existing pipeline.
+        rank = {"Cold": 0, "Warm": 1, "Hot": 2}
+        previous = before["score"] if before else None
+        if previous and rank[previous] > rank[score]:
+            score = previous
+
+        await cur.execute(
+            """
+            INSERT INTO leads (
+                contact_id, source, score, followup_plan, product_interest, quantity, target_date,
+                latest_intent, latest_sentiment, keywords, urgency, insight_summary,
+                next_followup_at, message_count, inbound_count, outbound_count, last_interaction_at
+            )
+            SELECT %s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                   COUNT(*),
+                   COUNT(*) FILTER (WHERE direction = 'inbound'),
+                   COUNT(*) FILTER (WHERE direction = 'outbound'),
+                   MAX(sent_at)
+            FROM messages WHERE contact_id = %s
+            ON CONFLICT (contact_id) DO UPDATE SET
+                score = EXCLUDED.score,
+                followup_plan = EXCLUDED.followup_plan,
+                product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
+                quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
+                target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
+                latest_intent = EXCLUDED.latest_intent,
+                latest_sentiment = EXCLUDED.latest_sentiment,
+                keywords = EXCLUDED.keywords,
+                urgency = EXCLUDED.urgency,
+                insight_summary = EXCLUDED.insight_summary,
+                next_followup_at = EXCLUDED.next_followup_at,
+                message_count = EXCLUDED.message_count,
+                inbound_count = EXCLUDED.inbound_count,
+                outbound_count = EXCLUDED.outbound_count,
+                last_interaction_at = EXCLUDED.last_interaction_at,
+                updated_at = NOW()
+            """,
+            (
+                contact_id, score, followup_plan_for(score), analysis.product_interest,
+                analysis.quantity, analysis.target_date, analysis.intent, analysis.sentiment,
+                analysis.keywords, analysis.urgency, analysis.summary, next_followup_at,
+                contact_id,
+            ),
+        )
+        await cur.execute(
+            """
+            INSERT INTO text_analyses (
+                message_id, contact_id, intent, sentiment, keywords,
+                product_interest, summary, urgency, lead_score
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (message_id) DO UPDATE SET
+                intent = EXCLUDED.intent, sentiment = EXCLUDED.sentiment,
+                keywords = EXCLUDED.keywords, product_interest = EXCLUDED.product_interest,
+                summary = EXCLUDED.summary, urgency = EXCLUDED.urgency,
+                lead_score = EXCLUDED.lead_score
+            """,
+            (
+                str(thread[-1]["id"]), contact_id, analysis.intent, analysis.sentiment,
+                analysis.keywords, analysis.product_interest, analysis.summary,
+                analysis.urgency, score,
+            ),
+        )
+
+    # No alert for old chats arriving through history sync.
+    recent = datetime.now(timezone.utc) - thread[-1]["sent_at"] < timedelta(hours=24)
+    if score == "Hot" and previous != "Hot" and recent:
+        await notify_n8n(
+            "webhook/owner-alert",
+            {
+                "reason": "hot_lead",
+                "score": score,
+                "intent": analysis.intent,
+                "message_preview": customer[-1][:240],
+            },
+        )
+
+
 async def _process_send_message(conn: Any, payload: dict[str, Any]) -> None:
     _, observe_only, _ = await get_runtime_mode(conn)
     if observe_only:
         logger.info("OBSERVE_ONLY_MODE active; ignoring send_message job.")
+        return
+
+    if settings.manual_chat_only:
+        logger.info("MANUAL_CHAT_ONLY active; ignoring send_message job.")
         return
 
     draft_id = payload["draft_id"]
@@ -666,7 +812,9 @@ async def dispatch_job(conn: Any, job: dict[str, Any]) -> None:
     if isinstance(payload, str):
         payload = json.loads(payload)
 
-    if job_type == "route_event":
+    if job_type == "analyze_marketing":
+        await _process_analyze_marketing(conn, payload)
+    elif job_type == "route_event":
         await _process_route_event(conn, payload)
     elif job_type == "generate_reply":
         await _process_generate_reply(conn, payload)

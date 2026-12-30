@@ -63,6 +63,8 @@ with col_insights:
                 </div>
                 <div style="font-size:0.86rem;color:#CBD5E1;line-height:1.7;">
                     <div><strong>Intent:</strong> <code>{ui_theme.esc(lead.get('latest_intent') or '-')}</code></div>
+                    <div><strong>Urgency:</strong> {ui_theme.esc((lead.get('urgency') or '-').title())}</div>
+                    <div><strong>Marketing Insight:</strong> {ui_theme.esc(lead.get('insight_summary') or '-')}</div>
                     <div><strong>Follow-up Track:</strong> {ui_theme.esc(lead.get('followup_plan') or '-')}</div>
                     <div><strong>Customer Interest:</strong> {ui_theme.esc(lead.get('product_interest') or '-')}</div>
                     <div><strong>Quantity / Target Date:</strong> {ui_theme.esc(qty_date)}</div>
