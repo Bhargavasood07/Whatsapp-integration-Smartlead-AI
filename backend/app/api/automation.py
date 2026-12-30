@@ -17,6 +17,7 @@ from app.services.takeover import is_within_customer_window
 from app.services.ycloud import YCloudClient, YCloudError
 from app.workers.message_worker import (
     _handle_inbound,
+    _process_analyze_marketing,
     _process_generate_reply,
     _process_send_message,
 )
@@ -95,6 +96,8 @@ async def automation_status() -> dict:
 
 @router.post("/mode")
 async def set_automation_mode(payload: AutomationModeRequest) -> dict:
+    if settings.manual_chat_only and payload.mode != "observe":
+        raise HTTPException(status_code=409, detail="MANUAL_CHAT_ONLY is enabled; only observe mode is available.")
     if pool.is_open:
         async with pool.connection() as conn:
             mode, observe_only, auto_send = await set_runtime_mode(conn, payload.mode)
@@ -114,6 +117,8 @@ async def set_automation_mode(payload: AutomationModeRequest) -> dict:
 
 @router.post("/send-whatsapp")
 async def send_whatsapp_message(payload: SendWhatsAppRequest) -> dict:
+    if settings.manual_chat_only:
+        raise HTTPException(status_code=409, detail="MANUAL_CHAT_ONLY is enabled; direct WhatsApp sending is disabled.")
     async with pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -230,6 +235,15 @@ async def simulate_inbound_and_automate(payload: SimulateInboundRequest) -> dict
         mode, observe_only, auto_send = await get_runtime_mode(conn)
         await _handle_inbound(conn, raw_event)
         async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, payload FROM jobs WHERE type = 'analyze_marketing' "
+                "AND status = 'pending' ORDER BY id DESC LIMIT 1"
+            )
+            analysis_job = await cur.fetchone()
+            if analysis_job:
+                await _process_analyze_marketing(conn, analysis_job["payload"])
+                await cur.execute("UPDATE jobs SET status = 'done' WHERE id = %s", (analysis_job["id"],))
+
             await cur.execute(
                 """
                 SELECT j.id, j.payload
