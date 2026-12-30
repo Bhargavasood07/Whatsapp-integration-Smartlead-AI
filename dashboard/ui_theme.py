@@ -509,6 +509,15 @@ def render_lead_card(lead: dict[str, Any]) -> None:
     notes = lead.get("notes")
     notes_html = f'<div class="lead-notes">{esc(notes)}</div>' if notes else ""
     kws_html = keyword_pills(lead.get("keywords"))
+    insight_html = "".join(
+        f'<div class="lead-meta"><strong>{label}:</strong> {esc(value)}</div>'
+        for label, value in (
+            ("Urgency", (lead.get("urgency") or "").title()),
+            ("Insight", lead.get("insight_summary")),
+            ("Your last reply", (lead.get("last_manual_reply") or "")[:160]),
+        )
+        if value
+    )
 
     badges = " ".join(
         [
@@ -533,6 +542,7 @@ def render_lead_card(lead: dict[str, Any]) -> None:
                     <strong>Msgs:</strong> {msgs} &nbsp;·&nbsp;
                     <strong>Track:</strong> {plan}
                 </div>
+                {insight_html}
                 {kws_html}
                 {notes_html}
             </div>
