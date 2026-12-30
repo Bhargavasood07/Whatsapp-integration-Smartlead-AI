@@ -41,6 +41,9 @@ class _FakeConn:
     async def commit(self):
         pass
 
+    async def set_autocommit(self, value):
+        pass
+
 
 def test_health_endpoint():
     with TestClient(app) as client:
@@ -81,6 +84,7 @@ def test_webhook_rejects_bad_sig_and_queues_valid_event(monkeypatch):
     secret = "whsec_test_abc"
     monkeypatch.setattr(settings, "ycloud_webhook_secret", secret)
 
+    monkeypatch.setattr(settings, "target_lead_phone", "+919999999999")
     executed: list = []
 
     @asynccontextmanager
@@ -142,6 +146,7 @@ def test_jwt_allows_authenticated_list_drafts(monkeypatch):
 
 
 def test_automation_mode_switch_roundtrip(monkeypatch):
+    monkeypatch.setattr(settings, "manual_chat_only", False)
     monkeypatch.setattr(settings, "observe_only_mode", True)
     monkeypatch.setattr(settings, "auto_send_enabled", False)
     token, _ = create_access_token(settings.owner_email)
@@ -157,3 +162,24 @@ def test_automation_mode_switch_roundtrip(monkeypatch):
         assert r2.status_code == 200
         assert r2.json()["observe_only_mode"] is True
         assert r2.json()["auto_send_enabled"] is False
+
+
+def test_manual_chat_only_blocks_manual_sends(monkeypatch):
+    monkeypatch.setattr(settings, "manual_chat_only", True)
+    token, _ = create_access_token(settings.owner_email)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with TestClient(app) as client:
+        direct = client.post(
+            "/automation/send-whatsapp",
+            headers=headers,
+            json={"contact_id": "00000000-0000-0000-0000-000000000001", "message": "Hello"},
+        )
+        approval = client.post(
+            "/drafts/00000000-0000-0000-0000-000000000001/approve",
+            headers=headers,
+            json={},
+        )
+
+    assert direct.status_code == 409
+    assert approval.status_code == 409
