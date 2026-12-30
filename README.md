@@ -14,6 +14,29 @@ Hybrid WhatsApp Business AI assistant implementing the **WA-SmartLead AI Final I
 - **Streamlit Dashboard (`dashboard/`)**: Owner login, Approvals, Inbox (with Pause/Resume), Leads CRM, and Knowledge Base editor.
 - **n8n Workflows (`automation/*.json`)**: Owner alerts, follow-up reminders, Google Sheets CRM sync, and daily digest.
 
+## Supabase Auth configuration (Python FastAPI)
+
+This repository's API and worker are Python/FastAPI, not a Node.js or Deno server. The API therefore does **not** install `@supabase/server` or `supabase-js`; those are JavaScript/TypeScript packages. Instead, the FastAPI owner guard can validate Supabase Auth access tokens against the project's JWKS endpoint using PyJWT's cryptographic support.
+
+Configure these values in your local root `.env` (never commit real keys):
+
+```dotenv
+SUPABASE_URL=https://jiuhdglevnklffwetuij.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_REPLACE_WITH_YOUR_PUBLISHABLE_KEY
+SUPABASE_SECRET_KEY=sb_secret_REPLACE_WITH_YOUR_SECRET_KEY
+SUPABASE_JWKS_URL=https://jiuhdglevnklffwetuij.supabase.co/auth/v1/.well-known/jwks.json
+```
+
+- The publishable key is intended for client-side/API identification; it is not an authentication token.
+- Keep `SUPABASE_SECRET_KEY` private. It is an administrative API key and must never be placed in frontend code or committed to Git.
+- `SUPABASE_JWKS_URL` is used to verify the signature, issuer, audience and expiry of Supabase Auth user access tokens. The secret API key is **not** used as a JWT signing key.
+- Set `OWNER_EMAIL` to the email address of the owner account in Supabase Auth. Protected FastAPI routes accept either the existing local owner JWT or a valid Supabase Auth access token whose email matches `OWNER_EMAIL`; other Supabase users are denied.
+- When calling a protected FastAPI route with a Supabase session, send `Authorization: Bearer <access_token>`. The existing username/password login continues to work.
+- PostgreSQL reads and writes continue to use `DATABASE_URL` through psycopg. Use Supabase Dashboard → Connect → Session pooler to get the database connection string; the REST publishable/secret keys are not substitutes for this connection string.
+- `npx skills add supabase/server` is an optional AI coding-agent skill, not an application dependency. Install `@supabase/server` only if a separate JavaScript/TypeScript backend or Supabase Edge Function is added.
+
+The backend reports `supabase_auth_enabled: true` from `/health` when both `SUPABASE_URL` and `SUPABASE_JWKS_URL` are configured. Server-side REST clients are available from `app.services.supabase_client`: `get_supabase_public_client()` uses the publishable key and `get_supabase_admin_client()` uses the secret key (or legacy service-role key). The admin client must remain server-only. The current lead/message persistence path continues to use PostgreSQL directly through `DATABASE_URL`.
+
 ## Single-lead manual-analysis mode
 
 Set these values in .env for the single-customer workflow:

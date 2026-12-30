@@ -28,10 +28,24 @@ class Settings(BaseSettings):
     gemini_embedding_model: str = "gemini-embedding-001"
     gemini_embedding_dimensions: int = 768
 
-    # Supabase / Postgres
+    # Supabase project/API configuration.
+    # The Python FastAPI backend verifies Supabase Auth access tokens through JWKS;
+    # data persistence continues to use DATABASE_URL + psycopg.
     supabase_url: str = ""
+    supabase_publishable_key: str = ""
+    supabase_secret_key: str = ""
+    supabase_jwks_url: str = ""
+    # Backwards compatibility for projects still using legacy service-role keys.
     supabase_service_role_key: str = ""
     database_url: str = ""
+
+    @property
+    def supabase_auth_enabled(self) -> bool:
+        return bool(self.supabase_url and self.supabase_jwks_url)
+
+    @property
+    def supabase_admin_key(self) -> str:
+        return self.supabase_secret_key or self.supabase_service_role_key
 
     # Google Sheets CRM
     google_sheet_id: str = ""
