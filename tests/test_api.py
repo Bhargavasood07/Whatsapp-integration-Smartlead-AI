@@ -4,9 +4,11 @@ import json
 import time
 from contextlib import asynccontextmanager
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+import pytest
 
-from app.auth import create_access_token, hash_password
+from app.auth import authenticate_owner_token, create_access_token, hash_password
 from app.config import settings
 from app.main import app
 
@@ -183,3 +185,46 @@ def test_manual_chat_only_blocks_manual_sends(monkeypatch):
 
     assert direct.status_code == 409
     assert approval.status_code == 409
+
+
+def test_supabase_auth_token_is_accepted_for_configured_owner(monkeypatch):
+    from app import auth as auth_module
+
+    monkeypatch.setattr(settings, "owner_email", "owner@omission.in")
+    monkeypatch.setattr(auth_module, "_decode_local_token", lambda _token: None)
+    monkeypatch.setattr(
+        auth_module,
+        "_decode_supabase_token",
+        lambda _token: {
+            "sub": "user-123",
+            "email": "OWNER@OMISSION.IN",
+            "role": "authenticated",
+        },
+    )
+
+    payload = authenticate_owner_token("supabase-user-access-token")
+
+    assert payload["role"] == "owner"
+    assert payload["auth_provider"] == "supabase"
+    assert payload["sub"] == "user-123"
+
+
+def test_supabase_auth_token_is_rejected_for_non_owner(monkeypatch):
+    from app import auth as auth_module
+
+    monkeypatch.setattr(settings, "owner_email", "owner@omission.in")
+    monkeypatch.setattr(auth_module, "_decode_local_token", lambda _token: None)
+    monkeypatch.setattr(
+        auth_module,
+        "_decode_supabase_token",
+        lambda _token: {
+            "sub": "user-456",
+            "email": "another-user@example.com",
+            "role": "authenticated",
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        authenticate_owner_token("other-user-access-token")
+
+    assert exc.value.status_code == 403
