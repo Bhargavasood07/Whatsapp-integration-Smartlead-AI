@@ -74,6 +74,7 @@ async def get_chat_messages(
                     l.latest_intent, l.latest_sentiment, l.keywords, l.message_count,
                     l.inbound_count, l.outbound_count, l.last_interaction_at,
                     l.followup_status, l.followup_plan, l.next_followup_at, l.notes,
+                    l.urgency, l.insight_summary,
                     cm.summary AS memory_summary, cm.budget, cm.requirement, cm.objections
                 FROM leads l
                 LEFT JOIN customer_memory cm ON cm.contact_id = l.contact_id
@@ -90,12 +91,12 @@ async def get_chat_messages(
                 FROM messages m
                 LEFT JOIN text_analyses ta ON ta.message_id = m.id
                 WHERE m.contact_id = %s
-                ORDER BY m.sent_at ASC
+                ORDER BY m.sent_at DESC
                 LIMIT %s
                 """,
                 (str(chat_id), limit),
             )
-            messages = await cur.fetchall()
+            messages = list(reversed(await cur.fetchall()))  # newest N, oldest first
     return {"contact": contact, "lead": lead, "messages": messages}
 
 
