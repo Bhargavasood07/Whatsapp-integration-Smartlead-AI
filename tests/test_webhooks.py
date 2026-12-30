@@ -3,7 +3,8 @@ import hmac
 import json
 import time
 
-from app.api.webhooks import valid
+from app.api.webhooks import is_target_lead, valid
+from app.config import settings
 
 
 def _sign(raw: bytes, secret: str, ts: int | None = None) -> str:
@@ -44,3 +45,26 @@ def test_signature_rejects_expired_timestamp():
     old_ts = int(time.time()) - 900
     header = _sign(raw, secret, ts=old_ts)
     assert valid(raw, header, secret=secret, tolerance_seconds=300) is False
+
+
+def test_single_user_lock(monkeypatch):
+    monkeypatch.setattr(settings, "target_lead_phone", "+91 98000-00101")
+    monkeypatch.setattr(settings, "target_lead_name", "")
+    inbound = "whatsapp.inbound_message.received"
+    echo = "whatsapp.smb.message.echoes"
+
+    def ev(kind, key, **msg):
+        return {"type": kind, key: msg}
+
+    assert is_target_lead(ev(inbound, "whatsappInboundMessage", **{"from": "+919800000101"}))
+    assert is_target_lead(ev(echo, "whatsappMessage", to="919800000101"))
+    assert not is_target_lead(ev(echo, "whatsappMessage", to="+919800000102"))
+    history = "whatsapp.smb.history"
+    assert is_target_lead(ev(history, "whatsappMessage", to="+919800000101"))
+    assert is_target_lead(ev(history, "whatsappInboundMessage", **{"from": "+919800000101"}))
+    assert not is_target_lead(ev(history, "whatsappMessage", to="+919800000102"))
+    assert not is_target_lead({"type": history, "progress": 40})
+    assert not is_target_lead(ev("whatsapp.message.updated", "whatsappMessage", to="+919800000101"))
+
+    monkeypatch.setattr(settings, "target_lead_phone", "")
+    assert not is_target_lead(ev(inbound, "whatsappInboundMessage", **{"from": "+919800000101"}))
