@@ -54,7 +54,14 @@ async def list_leads(
                     l.notes,
                     l.next_followup_at,
                     l.last_synced_at,
-                    l.updated_at
+                    l.updated_at,
+                    l.urgency,
+                    l.insight_summary,
+                    (
+                        SELECT m.body FROM messages m
+                        WHERE m.contact_id = l.contact_id AND m.source = 'echo'
+                        ORDER BY m.sent_at DESC LIMIT 1
+                    ) AS last_manual_reply
                 FROM leads l
                 JOIN contacts c ON c.id = l.contact_id
                 {where}
