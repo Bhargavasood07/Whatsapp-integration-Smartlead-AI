@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.auth import require_owner
+from app.config import settings
 from app.db import pool
 from app.schemas import ApproveDraftRequest, RejectDraftRequest
 from app.services.ycloud import YCloudClient, YCloudError
@@ -59,6 +60,8 @@ async def approve_draft(
     draft_id: UUID,
     payload: ApproveDraftRequest | None = None,
 ) -> dict:
+    if settings.manual_chat_only:
+        raise HTTPException(status_code=409, detail="MANUAL_CHAT_ONLY is enabled; draft approval cannot send WhatsApp messages.")
     async with pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
