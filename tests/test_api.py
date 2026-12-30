@@ -228,3 +228,23 @@ def test_supabase_auth_token_is_rejected_for_non_owner(monkeypatch):
         authenticate_owner_token("other-user-access-token")
 
     assert exc.value.status_code == 403
+
+
+def test_supabase_admin_client_prefers_new_secret_key(monkeypatch):
+    from app.services import supabase_client
+
+    calls = []
+    monkeypatch.setattr(settings, "supabase_url", "https://project.supabase.co")
+    monkeypatch.setattr(settings, "supabase_secret_key", "sb_secret_test")
+    monkeypatch.setattr(settings, "supabase_service_role_key", "legacy_key")
+    monkeypatch.setattr(
+        supabase_client,
+        "create_client",
+        lambda url, key: calls.append((url, key)) or "fake-admin-client",
+    )
+    supabase_client.get_supabase_admin_client.cache_clear()
+    try:
+        assert supabase_client.get_supabase_admin_client() == "fake-admin-client"
+        assert calls == [("https://project.supabase.co", "sb_secret_test")]
+    finally:
+        supabase_client.get_supabase_admin_client.cache_clear()
