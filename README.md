@@ -35,7 +35,7 @@ SUPABASE_JWKS_URL=https://jiuhdglevnklffwetuij.supabase.co/auth/v1/.well-known/j
 - PostgreSQL reads and writes continue to use `DATABASE_URL` through psycopg. Use Supabase Dashboard → Connect → Session pooler to get the database connection string; the REST publishable/secret keys are not substitutes for this connection string.
 - `npx skills add supabase/server` is an optional AI coding-agent skill, not an application dependency. Install `@supabase/server` only if a separate JavaScript/TypeScript backend or Supabase Edge Function is added.
 
-The backend reports `supabase_auth_enabled: true` from `/health` when both `SUPABASE_URL` and `SUPABASE_JWKS_URL` are configured.
+The backend reports `supabase_auth_enabled: true` from `/health` when both `SUPABASE_URL` and `SUPABASE_JWKS_URL` are configured. Server-side REST clients are available from `app.services.supabase_client`: `get_supabase_public_client()` uses the publishable key and `get_supabase_admin_client()` uses the secret key (or legacy service-role key). The admin client must remain server-only. The current lead/message persistence path continues to use PostgreSQL directly through `DATABASE_URL`.
 
 ## Single-lead manual-analysis mode
 
