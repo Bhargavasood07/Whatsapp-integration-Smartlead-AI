@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
-from app.schemas import GeminiAnalysis, LeadScore
+from app.schemas import GeminiAnalysis, LeadDetails, LeadScore, MarketingAnalysis
 
 PRICE_OR_CUSTOM_INTENTS = {"pricing", "quote", "discount", "custom_order", "delivery_date"}
 
@@ -58,6 +58,31 @@ def compute_lead_score(analysis: GeminiAnalysis, text: str = "") -> tuple[LeadSc
         return "Warm", now + timedelta(hours=20)
 
     return "Cold", now + timedelta(days=3)
+
+
+def compute_marketing_score(
+    analysis: MarketingAnalysis, customer_text: str = ""
+) -> tuple[LeadScore, datetime]:
+    """Bifurcation: the rules above, with urgency able to raise the result."""
+    score, followup = compute_lead_score(
+        GeminiAnalysis(
+            intent=analysis.intent,
+            lead_details=LeadDetails(
+                quantity=analysis.quantity,
+                target_date=analysis.target_date,
+                asks_price=analysis.asks_price,
+                asks_customisation=analysis.asks_customisation,
+                asks_to_order_or_pay=analysis.asks_to_order_or_pay,
+            ),
+        ),
+        customer_text,
+    )
+    now = datetime.now(timezone.utc)
+    if analysis.urgency == "high" and score == "Warm":
+        return "Hot", now
+    if analysis.urgency != "low" and score == "Cold":
+        return "Warm", now + timedelta(hours=20)
+    return score, followup
 
 
 def followup_plan_for(score: LeadScore) -> str:
