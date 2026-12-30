@@ -10,6 +10,12 @@ from app.config import settings
 from app.db import pool
 
 logger = logging.getLogger(__name__)
+
+# event type -> (payload key, field holding the customer's number)
+CAPTURED_EVENTS = {
+    "whatsapp.inbound_message.received": ("whatsappInboundMessage", "from"),
+    "whatsapp.smb.message.echoes": ("whatsappMessage", "to"),
+}
 router = APIRouter(tags=["webhooks"])
 
 
@@ -62,6 +68,41 @@ def valid(
     return hmac.compare_digest(received_sig.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _digits(value: object) -> str:
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def is_target_lead(event: dict) -> bool:
+    """True only for a captured event type belonging to the configured lead."""
+    if event.get("type") == "whatsapp.smb.history":
+        # One message per event: inbound and outbound arrive under different keys.
+        # Progress-only chunks carry neither and are ignored.
+        spec = (
+            ("whatsappInboundMessage", "from")
+            if "whatsappInboundMessage" in event
+            else ("whatsappMessage", "to")
+        )
+    else:
+        spec = CAPTURED_EVENTS.get(event.get("type"))
+    if not spec:
+        return False
+    key, phone_field = spec
+    msg = event.get(key) or event.get("data")
+    if not isinstance(msg, dict):
+        return False
+
+    target_phone = _digits(settings.target_lead_phone)
+    if target_phone and _digits(msg.get(phone_field)) == target_phone:
+        return True
+
+    # Echoes carry no profile name, so name matching applies to inbound only.
+    target_name = settings.target_lead_name.strip().casefold()
+    if target_name and phone_field == "from":
+        name = (msg.get("customerProfile") or {}).get("name")
+        return str(name or "").strip().casefold() == target_name
+    return False
+
+
 @router.post("/webhooks/ycloud")
 async def receive(request: Request) -> dict[str, str]:
     raw = await request.body()
@@ -75,27 +116,36 @@ async def receive(request: Request) -> dict[str, str]:
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-    event_id = event.get("id")
-    event_type = event.get("type")
-    if not event_id or not event_type:
-        raise HTTPException(status_code=400, detail="Missing event id or type")
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-    # Store raw event and enqueue worker job atomically; duplicate event IDs are ignored.
+    # Single-user lock: acknowledge and discard everything else without touching the DB.
+    if not is_target_lead(event):
+        return {"status": "ignored"}
+
+    event_id = event.get("id")
+    if not event_id:
+        raise HTTPException(status_code=400, detail="Missing event id")
+
+    # One atomic statement in autocommit = one DB round trip. Duplicate IDs are ignored.
     async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                WITH new AS (
-                    INSERT INTO events (id, type, raw)
-                    VALUES (%s, %s, %s::jsonb)
-                    ON CONFLICT (id) DO NOTHING
-                    RETURNING id
+        await conn.set_autocommit(True)
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    WITH new AS (
+                        INSERT INTO events (id, type, raw)
+                        VALUES (%s, %s, %s::jsonb)
+                        ON CONFLICT (id) DO NOTHING
+                        RETURNING id
+                    )
+                    INSERT INTO jobs (type, payload)
+                    SELECT 'route_event', jsonb_build_object('event_id', id) FROM new
+                    """,
+                    (str(event_id), event["type"], raw.decode("utf-8")),
                 )
-                INSERT INTO jobs (type, payload)
-                SELECT 'route_event', jsonb_build_object('event_id', id) FROM new
-                """,
-                (str(event_id), str(event_type), raw.decode("utf-8")),
-            )
-        await conn.commit()
+        finally:
+            await conn.set_autocommit(False)
 
     return {"status": "ok"}
