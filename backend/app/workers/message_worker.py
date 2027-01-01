@@ -34,6 +34,7 @@ from app.services.scoring import (
     followup_plan_for,
 )
 from app.services.sheets import notify_n8n
+from app.services.excel_online import append_message
 from app.services.takeover import (
     is_chat_paused,
     is_opt_out_message,
@@ -278,6 +279,15 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
             return
 
         message_id = str(inserted["id"])
+
+    # Record every new inbound message for eventual Excel sync, even if Microsoft is connected later.
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO excel_message_sync (message_id, status) VALUES (%s, 'pending') ON CONFLICT (message_id) DO NOTHING",
+            (message_id,),
+        )
+    if settings.excel_client_id and settings.excel_token_encryption_key:
+        await _enqueue_job(conn, "sync_excel_message", {"message_id": message_id})
 
     _, observe_only, _ = await get_runtime_mode(conn)
 
@@ -822,6 +832,8 @@ async def dispatch_job(conn: Any, job: dict[str, Any]) -> None:
         await _process_send_message(conn, payload)
     elif job_type == "daily_digest":
         await _process_daily_digest(conn, payload)
+    elif job_type == "sync_excel_message":
+        await append_message(str(payload["message_id"]))
     else:
         raise ValueError(f"Unknown job type: {job_type}")
 
