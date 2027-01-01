@@ -56,6 +56,28 @@ async def list_chats(
     return {"items": rows, "count": len(rows)}
 
 
+@router.get("/messages-feed")
+async def messages_feed(limit: int = Query(default=50, ge=1, le=200)) -> dict:
+    """Latest WhatsApp messages for the signed-in owner inbox."""
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT m.id, m.wamid, m.direction, m.source, m.body, m.raw_type,
+                       m.delivery_status, m.sent_at, c.name, c.phone,
+                       COALESCE(l.score, 'New') AS lead_score,
+                       COALESCE(s.status, 'pending') AS excel_sync_status
+                FROM messages m
+                JOIN contacts c ON c.id = m.contact_id
+                LEFT JOIN leads l ON l.contact_id = c.id
+                LEFT JOIN excel_message_sync s ON s.message_id = m.id
+                ORDER BY m.sent_at DESC
+                LIMIT %s
+                """, (limit,))
+            rows = await cur.fetchall()
+    return {"items": rows, "count": len(rows)}
+
+
 @router.get("/{chat_id}/messages")
 async def get_chat_messages(
     chat_id: UUID,
