@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.api.webhooks import _enqueue_event
+from app.api.webhooks import _enqueue_event, _normalize_whapi_message
 from app.api.webhooks import valid as valid_ycloud_signature
 from app.auth import require_owner
 from app.config import settings
@@ -22,8 +22,17 @@ from app.services.runtime_mode import (
     get_runtime_mode,
     set_runtime_mode,
 )
+from app.services.sheets import sync_leads_to_sheet
 from app.services.takeover import is_within_customer_window
+from app.services.whapi import (
+    WhapiClient,
+    WhapiError,
+    extract_phone_from_whapi,
+    get_whatsapp_client,
+    normalize_whapi_recipient,
+)
 from app.services.ycloud import REQUIRED_COEXISTENCE_EVENTS, YCloudClient, YCloudError
+from app.workers.history_import import _extract_body, _parse_ts, _upsert_contact
 from app.workers.message_worker import (
     _handle_inbound,
     _process_analyze_marketing,
@@ -72,6 +81,23 @@ class ConfigureMetaRequest(BaseModel):
     gemini_api_key: str = Field("", max_length=300)
 
 
+class ConnectWhapiRequest(BaseModel):
+    whapi_api_token: str = Field(..., min_length=6, max_length=400)
+    public_base_url: str = Field("", max_length=500)
+    webhook_route: Literal["n8n", "direct"] = "n8n"
+    whapi_webhook_secret: str = Field("", max_length=256)
+    wa_business_number: str = Field("", max_length=32)
+    gemini_api_key: str = Field("", max_length=300)
+    google_sheet_id: str = Field("", max_length=200)
+
+
+class FetchWhapiHistoryRequest(BaseModel):
+    chat_phone: str = Field("", max_length=32)
+    chat_limit: int = Field(10, ge=1, le=100)
+    messages_per_chat: int = Field(50, ge=1, le=500)
+    analyze: bool = True
+
+
 class ConfigureSingleUserRequest(BaseModel):
     single_user_lock_enabled: bool = False
     target_lead_phone: str = Field("", max_length=32)
@@ -92,6 +118,7 @@ class TestWebhookRoundtripRequest(BaseModel):
         "whatsapp.inbound_message.received",
         "whatsapp.smb.message.echoes",
     ] = "whatsapp.inbound_message.received"
+    provider: Literal["ycloud", "whapi"] = "ycloud"
 
 
 def _pick_business_number(phone_items: list[dict[str, Any]], explicit_number: str) -> str:
@@ -267,7 +294,7 @@ async def send_whatsapp_message(payload: SendWhatsAppRequest) -> dict:
                 )
 
     in_window = is_within_customer_window(contact["last_inbound_at"])
-    client = YCloudClient()
+    client = get_whatsapp_client()
     idem_key = f"manual:{uuid.uuid4().hex[:12]}"
 
     try:
@@ -297,7 +324,7 @@ async def send_whatsapp_message(payload: SendWhatsAppRequest) -> dict:
                 status_code=409,
                 detail="Outside 24h customer service window; enable approved template sending.",
             )
-    except YCloudError as exc:
+    except (YCloudError, WhapiError) as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
     wamid = result.get("wamid") or result.get("id")
@@ -448,9 +475,14 @@ async def get_agent_status() -> dict[str, Any]:
         "ycloud_configured": bool(settings.ycloud_api_key and settings.wa_business_number),
         "ycloud_api_key_set": bool(settings.ycloud_api_key),
         "ycloud_webhook_configured": bool(settings.ycloud_webhook_secret),
+        "whapi_configured": bool(settings.whapi_api_token),
+        "whapi_webhook_secret_configured": bool(settings.whapi_webhook_secret),
+        "active_whatsapp_provider": settings.active_whatsapp_provider,
         "meta_verify_configured": bool(settings.whatsapp_verify_token),
         "meta_secret_configured": bool(settings.whatsapp_app_secret),
         "gemini_configured": bool(settings.gemini_api_key),
+        "google_sheet_configured": bool(settings.google_sheet_id),
+        "n8n_base_url": settings.n8n_base_url,
         "wa_business_number": settings.wa_business_number,
         "single_user_lock_enabled": bool(settings.single_user_lock_enabled),
         "target_lead_phone": settings.target_lead_phone,
@@ -575,6 +607,86 @@ async def configure_meta_webhook(payload: ConfigureMetaRequest) -> dict[str, Any
     }
 
 
+@router.post("/connect-whapi")
+async def connect_whapi_agent(payload: ConnectWhapiRequest) -> dict[str, Any]:
+    """Verify Whapi.Cloud channel token, optionally register webhook, and persist credentials."""
+    token = payload.whapi_api_token.strip()
+    client = WhapiClient(api_token=token)
+    try:
+        health = await client.get_health()
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=400, detail=f"Whapi.Cloud rejected token: {exc}") from exc
+    except WhapiError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    user_info = health.get("user") if isinstance(health.get("user"), dict) else {}
+    detected_raw = str(
+        user_info.get("id")
+        or health.get("phone")
+        or payload.wa_business_number
+        or ""
+    ).strip()
+    detected_number = extract_phone_from_whapi(detected_raw) if detected_raw else ""
+
+    webhook_url = ""
+    webhook_result: dict[str, Any] = {}
+    base_url = payload.public_base_url.strip().rstrip("/")
+    if base_url:
+        if not base_url.startswith("https://"):
+            raise HTTPException(
+                status_code=422,
+                detail="Public HTTPS URL must start with https:// (required by Whapi.Cloud).",
+            )
+        if payload.webhook_route == "n8n":
+            webhook_url = f"{base_url}/webhook/whapi-lead-qualifier"
+        else:
+            webhook_url = f"{base_url}/webhooks/whapi"
+            if payload.whapi_webhook_secret.strip():
+                webhook_url = f"{webhook_url}?secret={payload.whapi_webhook_secret.strip()}"
+        try:
+            webhook_result = await client.register_webhook_endpoint(webhook_url)
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=400, detail=f"Whapi webhook registration failed: {exc}") from exc
+        except WhapiError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    env_updates: dict[str, str] = {
+        "WHAPI_API_TOKEN": token,
+        "WHATSAPP_PROVIDER": "whapi",
+    }
+    if detected_number:
+        env_updates["WA_BUSINESS_NUMBER"] = detected_number
+    if payload.whapi_webhook_secret.strip():
+        env_updates["WHAPI_WEBHOOK_SECRET"] = payload.whapi_webhook_secret.strip()
+    if payload.gemini_api_key.strip():
+        env_updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
+    if payload.google_sheet_id.strip():
+        env_updates["GOOGLE_SHEET_ID"] = payload.google_sheet_id.strip()
+
+    written_files = persist_env_updates(env_updates)
+    channel_status = (
+        (health.get("status") or {}).get("text")
+        if isinstance(health.get("status"), dict)
+        else health.get("status")
+    )
+    return {
+        "status": "connected",
+        "provider": "whapi",
+        "channel_status": str(channel_status or "connected"),
+        "wa_business_number": detected_number,
+        "webhook_url": webhook_url,
+        "webhook_route": payload.webhook_route,
+        "already_existed": bool(webhook_result.get("already_existed", False)),
+        "updated_files": written_files,
+        "next_step": (
+            "Whapi.Cloud token saved and webhook registered. "
+            "Make sure your n8n workflow 'Whapi.Cloud Lead Qualification & SmartLead Sync' is Active at http://localhost:5678."
+            if payload.webhook_route == "n8n"
+            else "Whapi.Cloud token saved and pointed directly to SmartLead /webhooks/whapi."
+        ),
+    }
+
+
 @router.post("/test-webhook-roundtrip")
 async def test_webhook_roundtrip(
     payload: TestWebhookRoundtripRequest | None = None,
@@ -583,44 +695,66 @@ async def test_webhook_roundtrip(
     req = payload or TestWebhookRoundtripRequest()
     event_id = f"evt_selftest_{uuid.uuid4().hex[:10]}"
     wamid = f"wamid.selftest.{uuid.uuid4().hex[:10]}"
+    sig_verified = True
+    used_ephemeral = not bool(settings.ycloud_webhook_secret)
 
-    if req.event_type == "whatsapp.smb.message.echoes":
-        raw_event: dict[str, Any] = {
-            "id": event_id,
-            "type": req.event_type,
-            "whatsappSmbMessageEcho": {
-                "id": wamid,
-                "from": settings.wa_business_number or "+910000000000",
-                "to": req.phone.strip(),
-                "type": "text",
-                "text": {"body": req.text.strip()},
-            },
+    if req.provider == "whapi":
+        digits = "".join(ch for ch in req.phone if ch.isdigit())
+        whapi_msg = {
+            "id": wamid,
+            "from_me": req.event_type == "whatsapp.smb.message.echoes",
+            "type": "text",
+            "chat_id": f"{digits}@s.whatsapp.net" if digits else req.phone.strip(),
+            "from": digits or req.phone.strip(),
+            "from_name": req.name.strip(),
+            "timestamp": int(time.time()),
+            "text": {"body": req.text.strip()},
         }
+        normalized = _normalize_whapi_message(whapi_msg)
+        if not normalized:
+            raise HTTPException(status_code=400, detail="Invalid Whapi test phone payload.")
+        event_id = str(normalized["id"])
+        raw_payload = json.dumps(normalized)
+        used_ephemeral = False
     else:
-        raw_event = {
-            "id": event_id,
-            "type": req.event_type,
-            "whatsappInboundMessage": {
-                "id": wamid,
-                "from": req.phone.strip(),
-                "customerProfile": {"name": req.name.strip()},
-                "type": "text",
-                "text": {"body": req.text.strip()},
-            },
-        }
+        if req.event_type == "whatsapp.smb.message.echoes":
+            raw_event: dict[str, Any] = {
+                "id": event_id,
+                "type": req.event_type,
+                "whatsappSmbMessageEcho": {
+                    "id": wamid,
+                    "from": settings.wa_business_number or "+910000000000",
+                    "to": req.phone.strip(),
+                    "type": "text",
+                    "text": {"body": req.text.strip()},
+                },
+            }
+        else:
+            raw_event = {
+                "id": event_id,
+                "type": req.event_type,
+                "whatsappInboundMessage": {
+                    "id": wamid,
+                    "from": req.phone.strip(),
+                    "customerProfile": {"name": req.name.strip()},
+                    "type": "text",
+                    "text": {"body": req.text.strip()},
+                },
+            }
 
-    raw_payload = json.dumps(raw_event)
-    raw_bytes = raw_payload.encode("utf-8")
-    sig_secret = settings.ycloud_webhook_secret or "ephemeral_agent_selftest_secret"
-    ts = str(int(time.time()))
-    sig_hex = hmac.new(
-        sig_secret.encode("utf-8"),
-        f"{ts}.".encode("utf-8") + raw_bytes,
-        hashlib.sha256,
-    ).hexdigest()
-    sig_header = f"t={ts},s={sig_hex}"
-    if not valid_ycloud_signature(raw_bytes, sig_header, secret=sig_secret):
-        raise HTTPException(status_code=500, detail="Webhook signature self-check failed.")
+        raw_payload = json.dumps(raw_event)
+        raw_bytes = raw_payload.encode("utf-8")
+        sig_secret = settings.ycloud_webhook_secret or "ephemeral_agent_selftest_secret"
+        ts = str(int(time.time()))
+        sig_hex = hmac.new(
+            sig_secret.encode("utf-8"),
+            f"{ts}.".encode("utf-8") + raw_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        sig_header = f"t={ts},s={sig_hex}"
+        sig_verified = valid_ycloud_signature(raw_bytes, sig_header, secret=sig_secret)
+        if not sig_verified:
+            raise HTTPException(status_code=500, detail="Webhook signature self-check failed.")
 
     await _enqueue_event(event_id, req.event_type, raw_payload)
 
@@ -658,11 +792,12 @@ async def test_webhook_roundtrip(
 
     return {
         "status": "verified",
+        "provider": req.provider,
         "event_id": event_id,
         "event_type": req.event_type,
-        "signature_verified": True,
+        "signature_verified": sig_verified,
         "worker_jobs_completed": jobs_completed,
-        "used_ephemeral_secret": not bool(settings.ycloud_webhook_secret),
+        "used_ephemeral_secret": used_ephemeral,
         "lead": lead_summary,
     }
 
@@ -689,4 +824,142 @@ async def configure_single_user_pipeline(payload: ConfigureSingleUserRequest) ->
         "manual_chat_only": settings.manual_chat_only,
         "analysis_debounce_seconds": settings.analysis_debounce_seconds,
         "updated_files": written,
+    }
+
+
+@router.post("/sync-sheets")
+async def sync_leads_to_google_sheets() -> dict[str, Any]:
+    """Sync SmartLead database leads directly to the configured Google Sheet tab."""
+    if not settings.google_sheet_id.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="GOOGLE_SHEET_ID is not configured in .env yet.",
+        )
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT l.id, c.phone, c.name, l.score, l.stage, l.product_interest,
+                       l.quantity, l.target_date, c.opted_out, l.next_followup_at,
+                       l.notes, l.updated_at
+                FROM leads l
+                JOIN contacts c ON c.id = l.contact_id
+                ORDER BY l.updated_at DESC
+                LIMIT 500
+                """
+            )
+            rows = await cur.fetchall()
+    synced_count = await sync_leads_to_sheet(rows)
+    return {
+        "status": "synced" if synced_count or not rows else "skipped",
+        "rows_synced": synced_count,
+        "total_leads": len(rows),
+        "sheet_tab": settings.google_sheet_tab,
+    }
+
+
+@router.post("/fetch-whapi-history")
+async def fetch_whapi_history_to_db(payload: FetchWhapiHistoryRequest | None = None) -> dict[str, Any]:
+    """Fetch existing WhatsApp chats/messages from Whapi.Cloud REST API and store them in the DB."""
+    req = payload or FetchWhapiHistoryRequest()
+    if not settings.whapi_api_token.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="WHAPI_API_TOKEN is not configured yet. Connect Whapi.Cloud first or import a WhatsApp .txt export.",
+        )
+
+    client = WhapiClient()
+    targets: list[tuple[str, str | None]] = []
+    if req.chat_phone.strip():
+        targets.append((normalize_whapi_recipient(req.chat_phone), None))
+    else:
+        try:
+            chats = await client.list_chats(count=min(500, req.chat_limit * 3))
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=400, detail=f"Whapi rejected /chats fetch: {exc}") from exc
+        except WhapiError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        for ch in chats:
+            cid = str(ch.get("id") or "").strip()
+            if not cid or any(s in cid for s in ("@g.us", "@broadcast", "@newsletter")):
+                continue
+            if ch.get("type") and ch.get("type") not in ("contact", "private"):
+                continue
+            targets.append((cid, str(ch.get("name") or "").strip() or None))
+            if len(targets) >= req.chat_limit:
+                break
+
+    chats_scanned = 0
+    messages_fetched = 0
+    messages_inserted = 0
+    touched_cids: list[str] = []
+    seen_cids: set[str] = set()
+
+    async with pool.connection() as conn:
+        for chat_id, chat_name in targets:
+            try:
+                raw_msgs = await client.list_chat_messages(chat_id, count=req.messages_per_chat)
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(status_code=400, detail=f"Whapi rejected /messages/list fetch: {exc}") from exc
+            except WhapiError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            chats_scanned += 1
+            phone = extract_phone_from_whapi(chat_id)
+            if not phone:
+                continue
+
+            contact_id = await _upsert_contact(conn, phone, chat_name)
+            for msg in raw_msgs:
+                if not isinstance(msg, dict):
+                    continue
+                messages_fetched += 1
+                wamid = str(msg.get("id") or "").strip()
+                if not wamid:
+                    continue
+                is_outbound = bool(msg.get("from_me", False))
+                direction = "outbound" if is_outbound else "inbound"
+                body, msg_type = _extract_body(msg)
+                sent_at = _parse_ts(msg.get("timestamp"))
+                sender_name = str(msg.get("from_name") or chat_name or "").strip() or None
+                if not is_outbound and sender_name:
+                    contact_id = await _upsert_contact(conn, phone, sender_name)
+
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO messages (wamid, contact_id, direction, source, body, raw_type, sent_at)
+                        VALUES (%s, %s, %s, 'history', %s, %s, %s)
+                        ON CONFLICT (wamid) DO NOTHING
+                        RETURNING id
+                        """,
+                        (wamid, contact_id, direction, body, msg_type, sent_at),
+                    )
+                    inserted_row = await cur.fetchone()
+                    if inserted_row is not None:
+                        messages_inserted += 1
+                        await cur.execute(
+                            """
+                            INSERT INTO excel_message_sync (message_id, status)
+                            VALUES (%s, 'pending')
+                            ON CONFLICT (message_id) DO NOTHING
+                            """,
+                            (str(inserted_row["id"]),),
+                        )
+                        if contact_id not in seen_cids:
+                            seen_cids.add(contact_id)
+                            touched_cids.append(contact_id)
+
+        if req.analyze:
+            for cid in touched_cids:
+                await _process_analyze_marketing(conn, {"contact_id": cid})
+        await conn.commit()
+
+    return {
+        "status": "fetched",
+        "chats_scanned": chats_scanned,
+        "messages_fetched": messages_fetched,
+        "messages_inserted": messages_inserted,
+        "contacts_updated": len(touched_cids),
     }

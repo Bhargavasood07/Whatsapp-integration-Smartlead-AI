@@ -1,0 +1,221 @@
+{
+  "name": "WA-SmartLead - Whapi FAQ, Order & Tracking Assistant",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## E-Commerce FAQ, Order & Tracking Flow (WeblineIndia + Whapi.Cloud + Gemini)\nAdapted from `weblineindia/n8n-Handle-WhatsApp-orders-FAQs-and-tracking-with-GPT-4o-Pinecone-and-Sheets` for **Whapi.Cloud + Gemini 3.1 Flash-Lite + SmartLead DB**.\nRoutes customer messages into `FAQ`, `ORDER`, `TRACK_ORDER`, or `HUMAN_SUPPORT`, syncs to SmartLead `/webhooks/whapi`, and logs alerts when human support or order confirmation is needed.",
+        "height": 200,
+        "width": 560
+      },
+      "id": "note-ecom",
+      "name": "E-Commerce Assistant Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [80, 40]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whapi-order-assistant",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "ecom-webhook",
+      "name": "Whapi Order/FAQ Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [100, 320],
+      "webhookId": "whapi-order-assistant"
+    },
+    {
+      "parameters": {
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\nconst raw = $input.first().json;\nconst payload = raw.body && typeof raw.body === 'object' ? raw.body : raw;\nconst msgs = Array.isArray(payload.messages) ? payload.messages : [payload];\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst geminiKey = safeEnv('GEMINI_API_KEY');\n\nreturn msgs.filter(m => m && !m.from_me && !String(m.chat_id || '').includes('@g.us')).map(m => {\n  const text = (m.text && m.text.body) ? String(m.text.body) : String(m.body || '');\n  const lower = text.toLowerCase();\n  let intent = 'FAQ';\n  if (/(track|status|where is my order|order id|ord[-_]?\\d+)/i.test(lower)) intent = 'TRACK_ORDER';\n  else if (/(order|buy|book|confirm|quantity|\\d+\\s*(boxes|hampers|pcs))/i.test(lower)) intent = 'ORDER';\n  else if (/(human|agent|support|refund|damaged|complaint)/i.test(lower)) intent = 'HUMAN_SUPPORT';\n\n  const digits = String(m.from || m.chat_id || '').split('@')[0].replace(/\\D/g, '');\n  return {\n    json: {\n      message_id: String(m.id || ('whapi_' + Date.now())),\n      chat_id: String(m.chat_id || (digits + '@s.whatsapp.net')),\n      phone: digits ? ('+' + digits) : '',\n      name: String(m.from_name || m.name || 'Customer'),\n      text,\n      intent,\n      raw_whapi_payload: { messages: [m] },\n      smartlead_webhook_url: smartleadBase + '/webhooks/whapi',\n      gemini_api_key: geminiKey,\n      whapi_api_token: safeEnv('WHAPI_API_TOKEN'),\n      n8n_secret: safeEnv('N8N_WEBHOOK_SECRET'),\n      auto_send_allowed: safeEnv('AUTO_SEND_ENABLED').toLowerCase() === 'true' && safeEnv('OBSERVE_ONLY_MODE').toLowerCase() !== 'true'\n    }\n  };\n});"
+      },
+      "id": "ecom-parse",
+      "name": "Extract Message & Intent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [340, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.smartlead_webhook_url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.raw_whapi_payload) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "ecom-smartlead-sync",
+      "name": "Sync Message to SmartLead DB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [580, 320],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {"caseSensitive": true, "leftValue": "", "typeValidation": "strict"},
+                "conditions": [{"id": "r-faq", "leftValue": "={{ $('Extract Message & Intent').item.json.intent }}", "rightValue": "FAQ", "operator": {"type": "string", "operation": "equals"}}],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "FAQ"
+            },
+            {
+              "conditions": {
+                "options": {"caseSensitive": true, "leftValue": "", "typeValidation": "strict"},
+                "conditions": [{"id": "r-order", "leftValue": "={{ $('Extract Message & Intent').item.json.intent }}", "rightValue": "ORDER", "operator": {"type": "string", "operation": "equals"}}],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ORDER"
+            },
+            {
+              "conditions": {
+                "options": {"caseSensitive": true, "leftValue": "", "typeValidation": "strict"},
+                "conditions": [{"id": "r-track", "leftValue": "={{ $('Extract Message & Intent').item.json.intent }}", "rightValue": "TRACK_ORDER", "operator": {"type": "string", "operation": "equals"}}],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "TRACK_ORDER"
+            },
+            {
+              "conditions": {
+                "options": {"caseSensitive": true, "leftValue": "", "typeValidation": "strict"},
+                "conditions": [{"id": "r-human", "leftValue": "={{ $('Extract Message & Intent').item.json.intent }}", "rightValue": "HUMAN_SUPPORT", "operator": {"type": "string", "operation": "equals"}}],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "HUMAN_SUPPORT"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ecom-switch",
+      "name": "Route Intent (FAQ/ORDER/TRACK/HUMAN)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [840, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Extract Message & Intent').item.json;\nreturn [{ json: { ...base, score: 'Warm', summary: 'FAQ inquiry: ' + base.text.slice(0, 120), reply_message: 'Thanks for asking! O-Mission Crafting offers custom gift hampers and pan-India shipping. Share your event details or reply human to chat with our team.' } }];"
+      },
+      "id": "route-faq",
+      "name": "Prepare FAQ Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 120]
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Extract Message & Intent').item.json;\nreturn [{ json: { ...base, score: 'Hot', summary: 'Order intent: ' + base.text.slice(0, 120), reply_message: 'Thank you! We received your order request and our owner is confirming stock, customization, and pricing shortly.' } }];"
+      },
+      "id": "route-order",
+      "name": "Prepare Order Lead (Hot)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 260]
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Extract Message & Intent').item.json;\nconst match = base.text.match(/(ORD[-_]?\\d+|#\\d{3,})/i);\nconst orderId = match ? match[1] : 'UNKNOWN';\nreturn [{ json: { ...base, score: 'Warm', summary: 'Order tracking inquiry (' + orderId + ')', reply_message: orderId === 'UNKNOWN' ? 'Please share your Order ID so we can check the dispatch status for you.' : ('Checking tracking status for order ' + orderId + '. Our team will update you shortly.') } }];"
+      },
+      "id": "route-track",
+      "name": "Prepare Order Tracking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/owner-alert",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $('Extract Message & Intent').item.json.n8n_secret }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ reason: 'human_support', score: 'Hot', intent: 'HUMAN_SUPPORT', contact_name: $('Extract Message & Intent').item.json.name, phone: $('Extract Message & Intent').item.json.phone, message_preview: $('Extract Message & Intent').item.json.text }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "route-human",
+      "name": "Escalate to Owner Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 540],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/whapi-sheets-log",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "ecom-log-sheets",
+      "name": "Log Order/Inquiry to Sheets Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 260],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Whapi Order/FAQ Webhook": {
+      "main": [[{"node": "Extract Message & Intent", "type": "main", "index": 0}]]
+    },
+    "Extract Message & Intent": {
+      "main": [[{"node": "Sync Message to SmartLead DB", "type": "main", "index": 0}]]
+    },
+    "Sync Message to SmartLead DB": {
+      "main": [[{"node": "Route Intent (FAQ/ORDER/TRACK/HUMAN)", "type": "main", "index": 0}]]
+    },
+    "Route Intent (FAQ/ORDER/TRACK/HUMAN)": {
+      "main": [
+        [{"node": "Prepare FAQ Response", "type": "main", "index": 0}],
+        [{"node": "Prepare Order Lead (Hot)", "type": "main", "index": 0}],
+        [{"node": "Prepare Order Tracking", "type": "main", "index": 0}],
+        [{"node": "Escalate to Owner Alert", "type": "main", "index": 0}]
+      ]
+    },
+    "Prepare FAQ Response": {
+      "main": [[{"node": "Log Order/Inquiry to Sheets Workflow", "type": "main", "index": 0}]]
+    },
+    "Prepare Order Lead (Hot)": {
+      "main": [[{"node": "Log Order/Inquiry to Sheets Workflow", "type": "main", "index": 0}]]
+    },
+    "Prepare Order Tracking": {
+      "main": [[{"node": "Log Order/Inquiry to Sheets Workflow", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {"name": "whapi"},
+    {"name": "ecommerce"},
+    {"name": "smartlead"}
+  ]
+}

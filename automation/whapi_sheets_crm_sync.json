@@ -1,0 +1,86 @@
+{
+  "name": "WA-SmartLead - Whapi & LeadBot Google Sheets CRM",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Google Sheets Lead Logging (LeadBot 24h + WeblineIndia Pattern)\nReceives qualified lead payloads from `Whapi.Cloud AI Lead Qualification` and upserts rows into the `Leads` tab of `$env.GOOGLE_SHEET_ID`.\n\n**Before Activating:**\n1. Set `GOOGLE_SHEET_ID` in `.env`.\n2. Open the **Upsert Lead to Google Sheets** node in n8n UI and attach your Google Sheets OAuth2 credential.\n3. Toggle this workflow **Active**.",
+        "height": 200,
+        "width": 520
+      },
+      "id": "note-sheets-crm",
+      "name": "Sheets Setup Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [80, 60]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whapi-sheets-log",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "sheets-webhook-in",
+      "name": "Webhook: Qualified Lead In",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [120, 320],
+      "webhookId": "whapi-sheets-log"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json;\nconst body = raw.body && typeof raw.body === 'object' ? raw.body : raw;\nreturn [{\n  json: {\n    Phone: String(body.phone || ''),\n    Name: String(body.name || ''),\n    Score: String(body.score || 'Warm'),\n    Intent: String(body.intent || ''),\n    Sentiment: String(body.sentiment || ''),\n    'Product Interest': String(body.product_interest || ''),\n    Quantity: String(body.quantity || ''),\n    'Target Date': String(body.target_date || ''),\n    'Last Message': String(body.message || '').slice(0, 500),\n    Summary: String(body.summary || ''),\n    'Suggested Reply': String(body.reply_message || ''),\n    'Updated At': String(body.received_at || new Date().toISOString())\n  }\n}];"
+      },
+      "id": "format-sheet-row",
+      "name": "Format Sheet Lead Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 320]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_SHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Leads"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "matchingColumns": [
+            "Phone"
+          ]
+        },
+        "options": {}
+      },
+      "id": "upsert-google-sheet",
+      "name": "Upsert Lead to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [620, 320],
+      "notes": "Attach Google Sheets OAuth2 credential in n8n UI before activating."
+    }
+  ],
+  "connections": {
+    "Webhook: Qualified Lead In": {
+      "main": [[{"node": "Format Sheet Lead Row", "type": "main", "index": 0}]]
+    },
+    "Format Sheet Lead Row": {
+      "main": [[{"node": "Upsert Lead to Google Sheets", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {"name": "sheets"},
+    {"name": "leadbot"},
+    {"name": "smartlead"}
+  ]
+}

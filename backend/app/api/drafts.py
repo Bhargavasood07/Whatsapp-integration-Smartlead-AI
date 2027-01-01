@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.auth import require_owner
 from app.db import pool
 from app.schemas import ApproveDraftRequest, RejectDraftRequest
-from app.services.ycloud import YCloudClient, YCloudError
+from app.services.whapi import WhapiError, get_whatsapp_client
+from app.services.ycloud import YCloudError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/drafts", tags=["drafts"], dependencies=[Depends(require_owner)])
@@ -108,8 +109,8 @@ async def approve_draft(
             )
         await conn.commit()
 
-    # Send via YCloud outside DB transaction lock
-    client = YCloudClient()
+    # Send via configured WhatsApp provider outside DB transaction lock
+    client = get_whatsapp_client()
     try:
         result = await client.send_text(
             to_phone=draft["phone"],
@@ -117,7 +118,7 @@ async def approve_draft(
             external_id=f"draft:{draft_id}",
         )
         wamid = result.get("wamid") or result.get("id")
-    except (YCloudError, Exception) as exc:
+    except (YCloudError, WhapiError, Exception) as exc:
         logger.error("Failed to send approved draft %s: %s", draft_id, type(exc).__name__)
         async with pool.connection() as conn:
             async with conn.cursor() as cur:
@@ -126,7 +127,7 @@ async def approve_draft(
                     (str(exc)[:500], str(draft_id)),
                 )
             await conn.commit()
-        raise HTTPException(status_code=502, detail="Failed to send message via YCloud")
+        raise HTTPException(status_code=502, detail="Failed to send message via WhatsApp provider")
 
     async with pool.connection() as conn:
         async with conn.cursor() as cur:

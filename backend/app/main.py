@@ -81,5 +81,7 @@ async def health() -> dict:
         "local_demo_mode": settings.local_demo_mode,
         "supabase_auth_enabled": settings.supabase_auth_enabled,
         "excel_configured": settings.excel_configured,
+        "whatsapp_provider": settings.active_whatsapp_provider,
+        "whapi_configured": bool(settings.whapi_api_token),
         "model": settings.gemini_model,
     }

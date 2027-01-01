@@ -1,0 +1,409 @@
+{
+  "name": "WA-SmartLead - Whapi.Cloud AI Lead Qualification",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Whapi.Cloud AI Lead Qualification + SmartLead Sync\nBuilt from:\n- **Whapi-Cloud/whatsapp-n8n-bot** (`messages[]`, `@g.us` filter, `from_me` echo check, `gate.whapi.cloud/messages/text`)\n- **enescingoz/awesome-n8n-templates** (`LeadBot 24h` + `Qualify WhatsApp Leads` scoring, Hot-lead alerts & Sheets routing)\n- **achiya-automation/whatsapp-n8n-starter** (modular webhook + keyword/AI fallback)\n- **WA-SmartLead AI** (SQLite/Supabase DB + Excel Online outbox + Observe-Only safety gate)",
+        "height": 220,
+        "width": 540
+      },
+      "id": "note-overview",
+      "name": "Workflow Architecture Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [60, 40]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whapi-lead-qualifier",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "whapi-webhook-in",
+      "name": "1. Whapi.Cloud Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [100, 340],
+      "webhookId": "whapi-lead-qualifier"
+    },
+    {
+      "parameters": {
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\n\nconst rawInput = $input.first().json;\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\nlet messages = [];\nif (Array.isArray(payload.messages)) {\n  messages = payload.messages;\n} else if (payload.message && typeof payload.message === 'object') {\n  messages = [payload.message];\n} else if (payload.from || payload.chat_id) {\n  messages = [payload];\n}\n\nconst extractPhone = (raw) => {\n  const str = String(raw || '').trim();\n  if (!str) return '';\n  const local = str.split('@')[0];\n  const digits = local.replace(/\\D/g, '');\n  return digits.length >= 7 ? '+' + digits : str;\n};\n\nconst extractBody = (msg) => {\n  const t = String(msg.type || 'text').toLowerCase();\n  if (t === 'text') {\n    if (msg.text && typeof msg.text === 'object') return String(msg.text.body || '');\n    if (typeof msg.text === 'string') return msg.text;\n    return String(msg.body || '');\n  }\n  if (t === 'image') return ('[Image] ' + String((msg.image && msg.image.caption) || '')).trim();\n  if (t === 'document') return ('[Document] ' + String((msg.document && msg.document.caption) || '')).trim();\n  if (t === 'video') return ('[Video] ' + String((msg.video && msg.video.caption) || '')).trim();\n  if (t === 'audio' || t === 'voice' || t === 'ptt') return '[Voice/Audio note]';\n  return String(msg.body || '[' + t + ']');\n};\n\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst whapiSecret = safeEnv('WHAPI_WEBHOOK_SECRET');\nconst geminiKey = safeEnv('GEMINI_API_KEY');\nconst whapiToken = safeEnv('WHAPI_API_TOKEN');\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\nconst autoAllowed = safeEnv('AUTO_SEND_ENABLED').toLowerCase() === 'true' && safeEnv('OBSERVE_ONLY_MODE').toLowerCase() !== 'true';\n\nconst out = [];\nfor (const msg of messages) {\n  if (!msg || typeof msg !== 'object') continue;\n  const chatId = String(msg.chat_id || '');\n  const fromRaw = String(msg.from || '');\n  if (chatId.includes('@g.us') || fromRaw.includes('@g.us') || chatId.includes('@broadcast') || chatId.includes('@newsletter')) {\n    continue;\n  }\n  const fromMe = Boolean(msg.from_me);\n  const phone = fromMe ? extractPhone(chatId || msg.to) : extractPhone(fromRaw || chatId);\n  if (!phone) continue;\n  const text = extractBody(msg).trim();\n  const name = String(msg.from_name || msg.pushname || msg.name || phone);\n  const optedOut = /^(stop|stop all|stop messages|unsubscribe|opt\\s*out)[.!]*$/i.test(text);\n  out.push({\n    json: {\n      message_id: String(msg.id || ('whapi_' + Date.now())),\n      chat_id: chatId || (phone.replace(/\\D/g, '') + '@s.whatsapp.net'),\n      phone,\n      name,\n      text,\n      message_type: String(msg.type || 'text').toLowerCase(),\n      from_me: fromMe,\n      opted_out: optedOut,\n      timestamp: msg.timestamp ? new Date(Number(msg.timestamp) * 1000).toISOString() : new Date().toISOString(),\n      raw_whapi_payload: { messages: [msg] },\n      smartlead_webhook_url: smartleadBase + '/webhooks/whapi' + (whapiSecret ? ('?secret=' + encodeURIComponent(whapiSecret)) : ''),\n      whapi_secret: whapiSecret,\n      gemini_api_key: geminiKey,\n      whapi_api_token: whapiToken,\n      n8n_secret: n8nSecret,\n      auto_send_allowed_env: autoAllowed,\n    },\n  });\n}\nreturn out;"
+      },
+      "id": "whapi-normalize",
+      "name": "2. Normalize Whapi Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [340, 340]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.smartlead_webhook_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.raw_whapi_payload) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "sync-smartlead-db",
+      "name": "3. Sync to SmartLead DB & Excel Outbox",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [580, 340],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "inbound-check",
+              "leftValue": "={{ !$('2. Normalize Whapi Messages').item.json.from_me && !$('2. Normalize Whapi Messages').item.json.opted_out && $('2. Normalize Whapi Messages').item.json.text.length > 0 }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-inbound-lead",
+      "name": "4. Inbound Customer Text?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [820, 340]
+    },
+    {
+      "parameters": {},
+      "id": "noop-echo-optout",
+      "name": "Echo or Opt-Out Synced",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1060, 520]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-gemini",
+              "leftValue": "={{ $('2. Normalize Whapi Messages').item.json.gemini_api_key.length > 0 }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-gemini-key",
+      "name": "5. Gemini Key Configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1060, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $('2. Normalize Whapi Messages').item.json.gemini_api_key }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are the WhatsApp lead qualification analyst for O-Mission Crafting (custom gift boxes & hampers). Analyze this WhatsApp message and return ONLY JSON with keys: score (Hot|Warm|Cold), intent (faq|hours|shipping|catalog|greeting|pricing|quote|custom_order|payment|complaint|human_request|other), sentiment (positive|neutral|negative|urgent), product_interest (string), quantity (string or null), target_date (string or null), keywords (array of 2-5 strings), summary (1 short sentence), needs_human (boolean), reply_message (concise helpful reply without inventing prices or dates). Message from ' + $('2. Normalize Whapi Messages').item.json.name + ' (' + $('2. Normalize Whapi Messages').item.json.phone + '): ' + $('2. Normalize Whapi Messages').item.json.text }] }], generationConfig: { temperature: 0.2, responseMimeType: 'application/json' } }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "gemini-qualify",
+      "name": "6a. Gemini 3.1 Flash-Lite Qualify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 140],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const normItems = $('2. Normalize Whapi Messages').all();\nconst inItems = $input.all();\n\nconst deterministicQualify = (name, text) => {\n  const lower = String(text || '').toLowerCase();\n  const qtyMatch = lower.match(/\\b(\\d+)\\s*(?:boxes|hampers|units|pcs|pieces)?\\b/);\n  const dateMatch = lower.match(/\\b(\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\\w*|friday|monday|tomorrow|next week)\\b/);\n  const quantity = qtyMatch ? qtyMatch[1] : null;\n  const target_date = dateMatch ? dateMatch[1] : null;\n\n  const isComplaint = /(refund|damaged|complaint|broken|cracked)/.test(lower);\n  const isHuman = /(human|person|agent|call me)/.test(lower);\n  const isOrder = /(want to order|place order|place an order|book now|how to pay|upi|gpay|phonepe|buy now|confirm order|order)/.test(lower);\n  const isPrice = /(price|cost|rate|quote|quotation|discount|bulk|moq|custom)/.test(lower);\n  const isFaq = /(hours|timing|open|deliver|delivery|ship|catalog)/.test(lower);\n\n  let score = 'Cold';\n  if (isOrder || (quantity && target_date) || /(urgent|asap)/.test(lower)) {\n    score = 'Hot';\n  } else if (isPrice) {\n    score = 'Warm';\n  }\n\n  let intent = 'greeting';\n  let sentiment = 'neutral';\n  let needs_human = false;\n  let reply_message = 'Hello ' + (name || 'there') + '! Thanks for messaging O-Mission Crafting. Let us know what boxes or hampers you are looking for!';\n\n  if (isComplaint) {\n    intent = 'complaint'; sentiment = 'negative'; needs_human = true;\n    reply_message = 'We are sorry to hear about this issue. Our owner is reviewing your message personally and will respond shortly.';\n  } else if (isHuman) {\n    intent = 'human_request'; sentiment = 'urgent'; needs_human = true;\n    reply_message = 'Sure! Connecting you directly with our team now.';\n  } else if (isOrder) {\n    intent = lower.includes('custom') ? 'custom_order' : 'payment';\n    sentiment = target_date ? 'urgent' : 'positive';\n    needs_human = true;\n    reply_message = 'Thank you for choosing O-Mission Crafting! We noted your order request and our owner will confirm pricing & availability shortly.';\n  } else if (isPrice) {\n    intent = 'pricing'; sentiment = 'positive'; needs_human = true;\n    reply_message = 'Thanks for contacting O-Mission Crafting! Please share your quantity and occasion so our team can send an accurate quote.';\n  } else if (isFaq) {\n    intent = lower.includes('hour') || lower.includes('open') ? 'hours' : (lower.includes('deliver') || lower.includes('ship') ? 'shipping' : 'catalog');\n    sentiment = 'positive';\n    reply_message = 'Welcome to O-Mission Crafting! We craft custom gift hampers & boxes with pan-India shipping. Reply with human anytime to reach our team.';\n  }\n\n  const keywords = ['gift box', 'hampers', 'custom', 'wedding', 'corporate', 'bulk', 'price', 'quote', 'order', 'delivery'].filter(k => lower.includes(k)).slice(0, 5);\n  return {\n    score,\n    intent,\n    sentiment,\n    product_interest: lower.includes('hamper') ? 'Custom Hampers' : (lower.includes('box') ? 'Gift Boxes' : 'Custom Gifting'),\n    quantity,\n    target_date,\n    keywords: keywords.length ? keywords : ['whatsapp', 'inquiry'],\n    summary: score + ' lead (' + intent + ') from WhatsApp message.',\n    needs_human,\n    reply_message,\n    analysis_source: 'deterministic_fallback'\n  };\n};\n\nreturn inItems.map((item, idx) => {\n  const norm = (normItems[idx] && normItems[idx].json) || (normItems[0] && normItems[0].json) || {};\n  let parsed = null;\n  const rawText = item.json && item.json.candidates && item.json.candidates[0] && item.json.candidates[0].content && item.json.candidates[0].content.parts && item.json.candidates[0].content.parts[0] && item.json.candidates[0].content.parts[0].text;\n  if (rawText) {\n    try {\n      parsed = JSON.parse(String(rawText).replace(/```json|```/g, '').trim());\n      parsed.analysis_source = 'gemini';\n    } catch (e) {\n      parsed = null;\n    }\n  }\n  if (!parsed || !parsed.score) {\n    parsed = deterministicQualify(norm.name, norm.text);\n  }\n  const score = ['Hot', 'Warm', 'Cold'].includes(parsed.score) ? parsed.score : 'Warm';\n  const intent = String(parsed.intent || 'other');\n  const needsHuman = Boolean(parsed.needs_human) || ['complaint', 'payment', 'human_request', 'refund', 'abuse'].includes(intent);\n  const autoSafe = ['faq', 'hours', 'shipping', 'catalog', 'greeting', 'delivery_areas'].includes(intent) && !needsHuman;\n  const canAutoSend = Boolean(norm.auto_send_allowed_env) && String(norm.whapi_api_token || '').length > 0 && autoSafe;\n\n  return {\n    json: {\n      message_id: norm.message_id,\n      chat_id: norm.chat_id,\n      phone: norm.phone,\n      name: norm.name,\n      message: norm.text,\n      score,\n      intent,\n      sentiment: String(parsed.sentiment || 'neutral'),\n      product_interest: parsed.product_interest || 'Custom Gifting',\n      quantity: parsed.quantity || '',\n      target_date: parsed.target_date || '',\n      keywords: Array.isArray(parsed.keywords) ? parsed.keywords : [],\n      summary: String(parsed.summary || ''),\n      needs_human: needsHuman,\n      reply_message: String(parsed.reply_message || ''),\n      analysis_source: parsed.analysis_source,\n      is_hot: score === 'Hot',\n      can_auto_send: canAutoSend,\n      whapi_api_token: norm.whapi_api_token || '',\n      n8n_secret: norm.n8n_secret || '',\n      received_at: norm.timestamp,\n    }\n  };\n});"
+      },
+      "id": "score-qualify-lead",
+      "name": "7. Score & Qualify Lead (Hot/Warm/Cold)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/whapi-sheets-log",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "sheets-webhook-forward",
+      "name": "8a. Forward to Google Sheets CRM Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1860, 80],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "hot-or-human",
+              "leftValue": "={{ $json.is_hot || $json.needs_human }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-hot-lead",
+      "name": "8b. Hot Lead or Needs Human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1860, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/owner-alert",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $json.n8n_secret }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ reason: $json.is_hot ? 'hot_lead' : 'needs_human', score: $json.score, intent: $json.intent, contact_name: $json.name, phone: $json.phone, draft_id: $json.message_id, message_preview: $json.message }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "notify-owner-alert",
+      "name": "9. Trigger Owner Alert Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2120, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "can-auto-send",
+              "leftValue": "={{ $json.can_auto_send }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-auto-send",
+      "name": "8c. Auto-Reply Enabled & Safe?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1860, 440]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://gate.whapi.cloud/messages/{{ $json.message_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.whapi_api_token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "whapi-mark-read",
+      "name": "9a. Mark Read (Whapi.Cloud)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2120, 440],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://gate.whapi.cloud/messages/text",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('7. Score & Qualify Lead (Hot/Warm/Cold)').item.json.whapi_api_token }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ to: $('7. Score & Qualify Lead (Hot/Warm/Cold)').item.json.chat_id, body: $('7. Score & Qualify Lead (Hot/Warm/Cold)').item.json.reply_message }) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "whapi-send-reply",
+      "name": "9b. Send Reply via Whapi.Cloud",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2360, 440],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "1. Whapi.Cloud Webhook": {
+      "main": [[{"node": "2. Normalize Whapi Messages", "type": "main", "index": 0}]]
+    },
+    "2. Normalize Whapi Messages": {
+      "main": [[{"node": "3. Sync to SmartLead DB & Excel Outbox", "type": "main", "index": 0}]]
+    },
+    "3. Sync to SmartLead DB & Excel Outbox": {
+      "main": [[{"node": "4. Inbound Customer Text?", "type": "main", "index": 0}]]
+    },
+    "4. Inbound Customer Text?": {
+      "main": [
+        [{"node": "5. Gemini Key Configured?", "type": "main", "index": 0}],
+        [{"node": "Echo or Opt-Out Synced", "type": "main", "index": 0}]
+      ]
+    },
+    "5. Gemini Key Configured?": {
+      "main": [
+        [{"node": "6a. Gemini 3.1 Flash-Lite Qualify", "type": "main", "index": 0}],
+        [{"node": "7. Score & Qualify Lead (Hot/Warm/Cold)", "type": "main", "index": 0}]
+      ]
+    },
+    "6a. Gemini 3.1 Flash-Lite Qualify": {
+      "main": [[{"node": "7. Score & Qualify Lead (Hot/Warm/Cold)", "type": "main", "index": 0}]]
+    },
+    "7. Score & Qualify Lead (Hot/Warm/Cold)": {
+      "main": [
+        [
+          {"node": "8a. Forward to Google Sheets CRM Workflow", "type": "main", "index": 0},
+          {"node": "8b. Hot Lead or Needs Human?", "type": "main", "index": 0},
+          {"node": "8c. Auto-Reply Enabled & Safe?", "type": "main", "index": 0}
+        ]
+      ]
+    },
+    "8b. Hot Lead or Needs Human?": {
+      "main": [
+        [{"node": "9. Trigger Owner Alert Workflow", "type": "main", "index": 0}],
+        []
+      ]
+    },
+    "8c. Auto-Reply Enabled & Safe?": {
+      "main": [
+        [{"node": "9a. Mark Read (Whapi.Cloud)", "type": "main", "index": 0}],
+        []
+      ]
+    },
+    "9a. Mark Read (Whapi.Cloud)": {
+      "main": [[{"node": "9b. Send Reply via Whapi.Cloud", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {"name": "whapi"},
+    {"name": "lead-qualification"},
+    {"name": "smartlead"}
+  ]
+}

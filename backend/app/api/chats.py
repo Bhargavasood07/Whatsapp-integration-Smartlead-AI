@@ -331,6 +331,14 @@ async def import_whatsapp_export(payload: ChatExportImportRequest) -> dict:
                 row = await cur.fetchone()
                 if row is not None:
                     inserted += 1
+                    await cur.execute(
+                        """
+                        INSERT INTO excel_message_sync (message_id, status)
+                        VALUES (%s, 'pending')
+                        ON CONFLICT (message_id) DO NOTHING
+                        """,
+                        (str(row["id"]),),
+                    )
                     if m["direction"] == "inbound":
                         inbound_added += 1
                         last_inbound_id = str(row["id"])

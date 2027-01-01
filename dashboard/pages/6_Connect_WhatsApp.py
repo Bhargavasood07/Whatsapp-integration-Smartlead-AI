@@ -22,17 +22,24 @@ except Exception as exc:
     st.stop()
 
 ycloud_ready = bool(agent.get("ycloud_configured") and agent.get("ycloud_webhook_configured"))
+whapi_ready = bool(agent.get("whapi_configured"))
 meta_ready = bool(agent.get("meta_verify_configured") and agent.get("meta_secret_configured"))
-agent_connected = ycloud_ready or meta_ready
+agent_connected = whapi_ready or ycloud_ready or meta_ready
 jobs = agent.get("jobs") or {}
 src = agent.get("messages_by_source") or {}
+
+provider_hint = (
+    "Whapi.Cloud + n8n"
+    if whapi_ready
+    else ("YCloud Coexistence" if ycloud_ready else ("Meta Cloud API" if meta_ready else "Enter API key or Whapi token"))
+)
 
 ui_theme.render_kpi_cards(
     [
         {
-            "label": "Official Agent",
+            "label": "WhatsApp Provider",
             "value": "Connected" if agent_connected else "Needs Setup",
-            "hint": "YCloud Coexistence" if ycloud_ready else ("Meta Cloud API" if meta_ready else "Enter API key & HTTPS URL"),
+            "hint": provider_hint,
             "accent": "#34D399" if agent_connected else "#FBBF24",
         },
         {
@@ -93,14 +100,201 @@ def _format_api_error(exc: Exception) -> str:
     return str(exc)
 
 
-tab_official, tab_meta, tab_monitor, tab_fallback = st.tabs(
+tab_whapi, tab_official, tab_meta, tab_monitor, tab_fallback = st.tabs(
     [
+        "🟢 Whapi.Cloud (No Meta Approval)",
         "🤖 Official Automated Agent (YCloud)",
         "🔌 Direct Meta Cloud API",
         "📡 Live Agent Pipeline Monitor",
         "📂 Older Chats > 6 Mo (.txt Fallback)",
     ]
 )
+
+with tab_whapi:
+    st.subheader("Connect Whapi.Cloud + n8n Lead Qualification (No Meta Verification)")
+    st.info(
+        "Built from **Whapi-Cloud/whatsapp-n8n-bot**, **awesome-n8n-templates (LeadBot 24h)**, "
+        "**whatsapp-n8n-starter**, and **WeblineIndia**: scan your QR code in Whapi.Cloud, "
+        "connect your token here, and incoming chats automatically route through n8n (`:5678`) "
+        "for Gemini Hot/Warm/Cold lead scoring, Google Sheets CRM logging, SmartLead DB storage, and Excel Online sync."
+    )
+
+    with st.form("whapi_agent_form"):
+        w1, w2 = st.columns(2)
+        whapi_api_token = w1.text_input(
+            "Whapi.Cloud API Token",
+            type="password",
+            placeholder="Paste Channel Token from panel.whapi.cloud",
+        )
+        whapi_public_url = w2.text_input(
+            "Public HTTPS URL (optional, for auto webhook setup)",
+            placeholder="https://your-tunnel-domain.trycloudflare.com",
+            help="Leave blank if running locally first; set your HTTPS tunnel URL to auto-register the Whapi webhook.",
+        )
+
+        w3, w4 = st.columns(2)
+        whapi_route = w3.selectbox(
+            "Webhook Target",
+            options=["n8n", "direct"],
+            format_func=lambda x: "n8n Lead Qualifier (:5678/webhook/whapi-lead-qualifier)" if x == "n8n" else "SmartLead FastAPI Direct (:8000/webhooks/whapi)",
+        )
+        whapi_secret = w4.text_input(
+            "Webhook Secret (optional)",
+            type="password",
+            placeholder="Optional shared secret for /webhooks/whapi",
+        )
+
+        w5, w6 = st.columns(2)
+        whapi_gemini_key = w5.text_input(
+            "Google Gemini API Key (optional)",
+            type="password",
+            placeholder="AIza... (upgrades rules to Gemini 3.1 Flash-Lite)",
+        )
+        whapi_sheet_id = w6.text_input(
+            "Google Sheet ID (optional)",
+            placeholder="1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+        )
+
+        if st.form_submit_button("🟢 Connect Whapi.Cloud", type="primary"):
+            if not whapi_api_token.strip():
+                st.error("Please enter your Whapi.Cloud API Token.")
+            else:
+                try:
+                    res = api_client.post(
+                        "/automation/connect-whapi",
+                        {
+                            "whapi_api_token": whapi_api_token.strip(),
+                            "public_base_url": whapi_public_url.strip(),
+                            "webhook_route": whapi_route,
+                            "whapi_webhook_secret": whapi_secret.strip(),
+                            "gemini_api_key": whapi_gemini_key.strip(),
+                            "google_sheet_id": whapi_sheet_id.strip(),
+                        },
+                    )
+                    st.session_state["whapi_agent_result"] = res
+                    st.session_state["connect_flash"] = (
+                        f"Whapi.Cloud connected ({res.get('channel_status')})"
+                        + (f" · Webhook: {res.get('webhook_url')}" if res.get("webhook_url") else ".")
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Whapi.Cloud setup failed: {_format_api_error(exc)}")
+
+    whapi_res = st.session_state.get("whapi_agent_result")
+    if whapi_res:
+        with st.container(border=True):
+            st.markdown("#### Whapi.Cloud Connection Status")
+            wc1, wc2, wc3 = st.columns(3)
+            wc1.metric("Channel Status", whapi_res.get("channel_status") or "connected")
+            wc2.metric("Business Number", whapi_res.get("wa_business_number") or "Detected on first message")
+            wc3.metric("Route", whapi_res.get("webhook_route") or "n8n")
+            if whapi_res.get("webhook_url"):
+                st.write("**Registered Webhook URL:**", f"`{whapi_res.get('webhook_url')}`")
+            st.info(whapi_res.get("next_step", ""))
+
+    st.markdown(
+        """
+        **Local Automation Endpoints:**
+        - **n8n UI:** `http://localhost:5678`
+        - **n8n Whapi Lead Qualifier Webhook:** `POST http://localhost:5678/webhook/whapi-lead-qualifier`
+        - **n8n Order & FAQ Webhook:** `POST http://localhost:5678/webhook/whapi-order-assistant`
+        - **SmartLead Direct Whapi Webhook:** `POST http://localhost:8000/webhooks/whapi`
+        """
+    )
+
+    st.divider()
+    st.subheader("⚡ 1-Click Whapi Pipeline Self-Test")
+    with st.form("whapi_selftest_form"):
+        wt1, wt2, wt3 = st.columns(3)
+        wt_phone = wt1.text_input("Test Customer Phone", value="+919999000222")
+        wt_name = wt2.text_input("Test Customer Name", value="Whapi Test Lead")
+        wt_event = wt3.selectbox(
+            "Event Type",
+            options=["whatsapp.inbound_message.received", "whatsapp.smb.message.echoes"],
+            format_func=lambda x: "Incoming Whapi Message (from_me=false)" if x.endswith("received") else "Owner Phone Echo (from_me=true)",
+        )
+        wt_text = st.text_input(
+            "Sample WhatsApp Message",
+            value="Hi! Want to order 30 custom wedding hampers for 15 Feb. How to pay via UPI?",
+        )
+        if st.form_submit_button("▶ Test Whapi Pipeline Now", type="secondary"):
+            try:
+                out = api_client.post(
+                    "/automation/test-webhook-roundtrip",
+                    {
+                        "phone": wt_phone.strip(),
+                        "name": wt_name.strip(),
+                        "text": wt_text.strip(),
+                        "event_type": wt_event,
+                        "provider": "whapi",
+                    },
+                )
+                st.session_state["whapi_test_result"] = out
+                lead = out.get("lead") or {}
+                st.session_state["connect_flash"] = (
+                    f"Whapi pipeline verified ({out.get('event_id')})! "
+                    f"Lead scored {lead.get('score', 'Updated')} · Intent: {lead.get('latest_intent', 'analyzed')}."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Whapi self-test failed: {_format_api_error(exc)}")
+
+    whapi_test_out = st.session_state.get("whapi_test_result")
+    if whapi_test_out:
+        lead = whapi_test_out.get("lead") or {}
+        with st.container(border=True):
+            st.markdown("#### Latest Whapi Pipeline Verification")
+            wm1, wm2, wm3 = st.columns(3)
+            wm1.metric("Worker Jobs Run", whapi_test_out.get("worker_jobs_completed", 0))
+            wm2.metric("AI Lead Score", lead.get("score") or "-")
+            wm3.metric("Intent / Plan", f"{lead.get('latest_intent') or '-'} · {lead.get('followup_plan') or '-'}")
+            if lead.get("insight_summary"):
+                st.write(f"**Summary:** {lead['insight_summary']}")
+
+    if st.button("📊 Sync SmartLead Leads to Google Sheets Now"):
+        try:
+            sres = api_client.post("/automation/sync-sheets", {})
+            st.session_state["connect_flash"] = (
+                f"Google Sheets sync: {sres.get('rows_synced', 0)} of {sres.get('total_leads', 0)} leads synced to tab '{sres.get('sheet_tab')}'."
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Google Sheets sync note: {_format_api_error(exc)}")
+
+    st.divider()
+    st.subheader("📥 Fetch Existing WhatsApp Messages from Whapi.Cloud into Database")
+    st.caption(
+        "Pulls past 1-on-1 WhatsApp text chats via Whapi.Cloud (`GET /chats` + `GET /messages/list/{ChatID}`), "
+        "deduplicates messages into SmartLead DB, queues Excel Online outbox, and scores leads (without sending replies). "
+        "Prefer offline import? Use the `.txt Fallback` tab on the right."
+    )
+    with st.form("whapi_fetch_history_form"):
+        fh1, fh2, fh3 = st.columns(3)
+        fh_phone = fh1.text_input(
+            "Specific Customer Phone (optional)",
+            placeholder="Leave blank to fetch recent 1-on-1 chats",
+        )
+        fh_chats = fh2.number_input("Max Chats", min_value=1, max_value=100, value=10, step=1)
+        fh_msgs = fh3.number_input("Messages per Chat", min_value=1, max_value=500, value=50, step=10)
+        fh_analyze = st.checkbox("Run AI Lead Qualification on fetched chats", value=True)
+        if st.form_submit_button("📥 Fetch WhatsApp Chats into Database", type="secondary"):
+            try:
+                fres = api_client.post(
+                    "/automation/fetch-whapi-history",
+                    {
+                        "chat_phone": fh_phone.strip(),
+                        "chat_limit": int(fh_chats),
+                        "messages_per_chat": int(fh_msgs),
+                        "analyze": fh_analyze,
+                    },
+                )
+                st.session_state["connect_flash"] = (
+                    f"Fetched {fres.get('messages_fetched', 0)} message(s) across {fres.get('chats_scanned', 0)} chat(s); "
+                    f"saved {fres.get('messages_inserted', 0)} new message(s) into database ({fres.get('contacts_updated', 0)} lead(s) updated)."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Whapi fetch failed: {_format_api_error(exc)}")
 
 with tab_official:
     st.subheader("Automate YCloud Coexistence Onboarding (Embedded Signup Partner)")
@@ -363,10 +557,14 @@ with tab_monitor:
 
     st.write(
         {
+            "Active Provider": agent.get("active_whatsapp_provider"),
             "Automation Mode": agent.get("mode"),
+            "Whapi.Cloud Configured": whapi_ready,
             "YCloud Coexistence Ready": ycloud_ready,
             "Direct Meta Ready": meta_ready,
             "Gemini AI Key Set": agent.get("gemini_configured"),
+            "Google Sheet Configured": agent.get("google_sheet_configured"),
+            "n8n URL": agent.get("n8n_base_url") or "http://localhost:5678",
             "Storage Backend": agent.get("db_backend"),
             "Total Webhook Events": agent.get("total_events_received"),
             "Last Webhook Event At": agent.get("last_event_at") or "None yet",

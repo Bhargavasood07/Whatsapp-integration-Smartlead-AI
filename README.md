@@ -24,7 +24,9 @@ flowchart LR
 | Configuration | [`backend/app/config.py`](backend/app/config.py) | Microsoft Excel Online (`MS_*`), YCloud, Supabase/SQLite, and observe-only settings |
 | Excel Online Service | [`backend/app/services/excel_online.py`](backend/app/services/excel_online.py) | MSAL OAuth2 (`Files.ReadWrite`), workbook/table provisioning, Microsoft Graph row append |
 | Excel API Routes | [`backend/app/api/excel.py`](backend/app/api/excel.py) | `/integrations/excel/{status,configure,auth-url,callback,provision-workbook,sync-pending}` |
-| YCloud Webhook | [`backend/app/api/webhooks.py`](backend/app/api/webhooks.py) | `POST /webhooks/ycloud` (plus `/webhooks/whatsapp`), HMAC verification & durable queueing |
+| YCloud Webhook | [`backend/app/api/webhooks.py`](backend/app/api/webhooks.py) | `POST /webhooks/ycloud`, `/webhooks/whatsapp`, & `/webhooks/whapi` durable queueing |
+| Whapi.Cloud Client | [`backend/app/services/whapi.py`](backend/app/services/whapi.py) | No-Meta-approval Whapi.Cloud send, webhook setup, & chat history fetch |
+| n8n Whapi Workflows | [`docs/WHAPI_N8N_SETUP.md`](docs/WHAPI_N8N_SETUP.md) | Whapi.Cloud lead qualification, Google Sheets CRM, & order/FAQ workflows |
 | Background Worker | [`backend/app/workers/message_worker.py`](backend/app/workers/message_worker.py) | Deduplicated `sync_excel` job processor with retry tracking |
 | Inbox & Chats API | [`backend/app/api/chats.py`](backend/app/api/chats.py) | `GET /chats/messages/inbox` (phone search, date & lead score filters, sync status) |
 | WhatsApp Inbox UI | [`dashboard/pages/5_WhatsApp_Inbox.py`](dashboard/pages/5_WhatsApp_Inbox.py) | Latest WhatsApp messages, lead scores, filters, Excel Sync status & OAuth setup |

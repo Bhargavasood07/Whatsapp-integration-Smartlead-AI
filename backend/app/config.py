@@ -21,6 +21,25 @@ class Settings(BaseSettings):
     whatsapp_verify_token: str = ""
     whatsapp_app_secret: str = ""
 
+    # Whapi.Cloud (No-Meta-Approval WhatsApp API)
+    whapi_api_token: str = ""
+    whapi_base_url: str = "https://gate.whapi.cloud"
+    whapi_webhook_secret: str = ""
+    whatsapp_provider: str = "auto"  # auto | whapi | ycloud | meta
+
+    @property
+    def active_whatsapp_provider(self) -> str:
+        pref = (self.whatsapp_provider or "auto").strip().lower()
+        if pref in ("whapi", "ycloud", "meta"):
+            return pref
+        if self.whapi_api_token.strip():
+            return "whapi"
+        if self.ycloud_api_key.strip():
+            return "ycloud"
+        if self.whatsapp_verify_token.strip():
+            return "meta"
+        return "unconfigured"
+
     # Single-user lock & manual-chat pipeline
     target_lead_phone: str = ""
     target_lead_name: str = ""

@@ -18,7 +18,7 @@ from app.db import pool
 from app.services.gemini import gemini_service
 from app.services.scoring import followup_plan_for
 from app.services.sheets import notify_n8n
-from app.services.ycloud import YCloudClient, YCloudError
+from app.services.whapi import get_whatsapp_client
 
 logger = logging.getLogger(__name__)
 
@@ -525,7 +525,7 @@ async def resolve_approval_branch(
     if not final_reply:
         raise ValueError("Reply text cannot be empty.")
 
-    client = YCloudClient()
+    client = get_whatsapp_client()
     send_res = await client.send_text(
         to_phone=draft["phone"],
         body=final_reply,

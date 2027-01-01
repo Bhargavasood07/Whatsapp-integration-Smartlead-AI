@@ -44,7 +44,7 @@ from app.services.takeover import (
     is_within_customer_window,
     pause_until,
 )
-from app.services.ycloud import YCloudClient
+from app.services.whapi import get_whatsapp_client
 from app.workers.history_import import (
     _extract_body,
     _parse_ts,
@@ -954,7 +954,7 @@ async def _process_send_message(conn: Any, payload: dict[str, Any]) -> None:
             return
 
     final_text = draft["edited_text"] or draft["text"]
-    client = YCloudClient()
+    client = get_whatsapp_client()
     result = await client.send_text(
         to_phone=draft["phone"],
         body=final_text,

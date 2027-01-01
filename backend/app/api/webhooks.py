@@ -10,6 +10,7 @@ from fastapi.responses import PlainTextResponse
 
 from app.config import settings
 from app.db import pool
+from app.services.whapi import extract_phone_from_whapi
 
 logger = logging.getLogger(__name__)
 
@@ -332,3 +333,119 @@ async def receive_meta_webhook(
                 queued += 1
 
     return {"status": "ok", "events_queued": queued}
+
+
+def _normalize_whapi_message(item: dict) -> dict | None:
+    """Convert a Whapi.Cloud `messages[]` item into a normalized SmartLead event."""
+    if not isinstance(item, dict):
+        return None
+    chat_id = str(item.get("chat_id") or "")
+    from_raw = str(item.get("from") or "")
+    if any(suffix in chat_id or suffix in from_raw for suffix in ("@g.us", "@broadcast", "@newsletter")):
+        return None
+
+    from_me = bool(item.get("from_me", False))
+    wamid = str(item.get("id") or f"whapi_{uuid.uuid4().hex[:12]}")
+    raw_type = str(item.get("type") or "text").lower()
+    if raw_type in ("voice", "ptt"):
+        norm_type = "audio"
+    else:
+        norm_type = raw_type
+
+    text_field = item.get("text")
+    if isinstance(text_field, dict):
+        text_obj = text_field
+    elif isinstance(text_field, str):
+        text_obj = {"body": text_field}
+    elif item.get("body") is not None:
+        text_obj = {"body": str(item.get("body"))}
+    else:
+        text_obj = {}
+
+    payload_body: dict[str, object] = {
+        "id": wamid,
+        "type": norm_type,
+        "text": text_obj,
+        "timestamp": item.get("timestamp"),
+    }
+    for media_key in ("image", "document", "video", "audio"):
+        if isinstance(item.get(media_key), dict):
+            payload_body[media_key] = item[media_key]
+
+    if from_me:
+        to_phone = extract_phone_from_whapi(chat_id or str(item.get("to") or ""))
+        if not to_phone:
+            return None
+        payload_body["to"] = to_phone
+        if settings.wa_business_number:
+            payload_body["from"] = settings.wa_business_number
+        return {
+            "id": f"whapi:{wamid}",
+            "type": "whatsapp.smb.message.echoes",
+            "source_provider": "whapi",
+            "whatsappSmbMessageEcho": payload_body,
+        }
+
+    from_phone = extract_phone_from_whapi(from_raw or chat_id)
+    if not from_phone:
+        return None
+    payload_body["from"] = from_phone
+    sender_name = item.get("from_name") or item.get("pushname") or item.get("name")
+    payload_body["customerProfile"] = {"name": sender_name}
+    return {
+        "id": f"whapi:{wamid}",
+        "type": "whatsapp.inbound_message.received",
+        "source_provider": "whapi",
+        "whatsappInboundMessage": payload_body,
+    }
+
+
+@router.post("/webhooks/whapi")
+async def receive_whapi_webhook(
+    request: Request,
+    secret: str | None = Query(default=None),
+    x_whapi_secret: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Receive Whapi.Cloud webhook messages (no Meta Business verification required)."""
+    if settings.whapi_webhook_secret:
+        provided = (x_whapi_secret or secret or "").strip()
+        if not provided or not hmac.compare_digest(provided, settings.whapi_webhook_secret):
+            logger.warning("Rejected Whapi webhook with invalid secret")
+            raise HTTPException(status_code=401, detail="Invalid Whapi webhook secret")
+
+    try:
+        payload = json.loads(await request.body() or b"{}")
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    raw_messages = payload.get("messages")
+    if isinstance(raw_messages, list):
+        items = raw_messages
+    elif isinstance(payload.get("message"), dict):
+        items = [payload["message"]]
+    elif payload.get("from") or payload.get("chat_id"):
+        items = [payload]
+    else:
+        items = []
+
+    queued = 0
+    ignored_groups = 0
+    for item in items:
+        if isinstance(item, dict) and any(
+            s in str(item.get("chat_id") or "") or s in str(item.get("from") or "")
+            for s in ("@g.us", "@broadcast", "@newsletter")
+        ):
+            ignored_groups += 1
+            continue
+        normalized = _normalize_whapi_message(item)
+        if not normalized:
+            continue
+        if _single_user_lock_active() and not is_target_lead(normalized):
+            continue
+        await _enqueue_event(normalized["id"], normalized["type"], json.dumps(normalized))
+        queued += 1
+
+    return {"status": "ok", "events_queued": queued, "ignored_groups": ignored_groups}

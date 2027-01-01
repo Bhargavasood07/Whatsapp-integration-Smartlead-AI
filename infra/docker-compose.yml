@@ -74,9 +74,16 @@ services:
       - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
       - GENERIC_TIMEZONE=Asia/Kolkata
       - TZ=Asia/Kolkata
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - N8N_WEBHOOK_SECRET=${N8N_WEBHOOK_SECRET}
+      - SMARTLEAD_API_URL=http://api:8000
+      - WHAPI_API_TOKEN=${WHAPI_API_TOKEN}
+      - WHAPI_WEBHOOK_SECRET=${WHAPI_WEBHOOK_SECRET}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
       - GOOGLE_SHEET_ID=${GOOGLE_SHEET_ID}
       - OWNER_EMAIL=${OWNER_EMAIL}
+      - AUTO_SEND_ENABLED=${AUTO_SEND_ENABLED:-false}
+      - OBSERVE_ONLY_MODE=${OBSERVE_ONLY_MODE:-true}
     volumes:
       - n8n_data:/home/node/.n8n
       - ../automation:/automation:ro
