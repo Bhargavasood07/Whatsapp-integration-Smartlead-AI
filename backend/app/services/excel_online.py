@@ -128,20 +128,33 @@ async def append_message(message_id: str) -> None:
             if sync_row and sync_row["status"] == "synced":
                 return
 
-    token = await _access_token()
-    workbook_path = quote(settings.excel_workbook_path.lstrip("/"), safe="/")
-    table = quote(settings.excel_table_name, safe="")
-    url = f"{GRAPH}/me/drive/root:/{workbook_path}:/workbook/tables/{table}/rows/add"
-    values = [[
-        str(row["wamid"] or row["id"]), str(row["name"] or ""), str(row["phone"] or ""),
-        str(row["body"] or ""), str(row["raw_type"] or "text"), str(row["direction"]),
-        row["sent_at"].astimezone(timezone.utc).isoformat() if row["sent_at"].tzinfo else row["sent_at"].replace(tzinfo=timezone.utc).isoformat(),
-        str(row["lead_score"]), "Synced",
-    ]]
-    async with httpx.AsyncClient(timeout=35) as client:
-        response = await client.post(url, headers={"Authorization": f"Bearer {token}",
-            "Content-Type": "application/json"}, json={"index": None, "values": values})
-        response.raise_for_status()
+    try:
+        token = await _access_token()
+        workbook_path = quote(settings.excel_workbook_path.lstrip("/"), safe="/")
+        table = quote(settings.excel_table_name, safe="")
+        url = f"{GRAPH}/me/drive/root:/{workbook_path}:/workbook/tables/{table}/rows/add"
+        values = [[
+            str(row["wamid"] or row["id"]), str(row["name"] or ""), str(row["phone"] or ""),
+            str(row["body"] or ""), str(row["raw_type"] or "text"), str(row["direction"]),
+            row["sent_at"].astimezone(timezone.utc).isoformat() if row["sent_at"].tzinfo else row["sent_at"].replace(tzinfo=timezone.utc).isoformat(),
+            str(row["lead_score"]), "Synced",
+        ]]
+        async with httpx.AsyncClient(timeout=35) as client:
+            response = await client.post(url, headers={"Authorization": f"Bearer {token}",
+                "Content-Type": "application/json"}, json={"index": None, "values": values})
+            response.raise_for_status()
+    except Exception as exc:
+        async with pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """INSERT INTO excel_message_sync (message_id, status, last_error)
+                       VALUES (%s, 'failed', %s)
+                       ON CONFLICT (message_id) DO UPDATE SET status='failed',
+                         last_error=EXCLUDED.last_error, updated_at=NOW()""",
+                    (message_id, str(exc)[:1000]),
+                )
+            await conn.commit()
+        raise
 
     async with pool.connection() as conn:
         async with conn.cursor() as cur:
