@@ -50,7 +50,8 @@ with st.expander("Connect Microsoft Excel Online", expanded=not bool(status.get(
                 result = api_client.post("/integrations/excel/complete-device-login",
                     {"device_code": st.session_state["excel_device_code"]})
                 if result.get("status") == "connected":
-                    st.success(result["message"])
+                    pending = api_client.post("/integrations/excel/sync-pending")
+                    st.success(result["message"] + " Pending messages queued: " + str(pending.get("count", 0)))
                     st.session_state.pop("excel_device_code", None)
                     st.session_state.pop("excel_user_code", None)
                     st.rerun()
