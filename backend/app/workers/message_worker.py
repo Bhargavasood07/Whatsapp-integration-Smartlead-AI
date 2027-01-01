@@ -280,7 +280,12 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
 
         message_id = str(inserted["id"])
 
-    # Queue Excel append only for newly received inbound messages; PostgreSQL remains the source of truth.
+    # Record every new inbound message for eventual Excel sync, even if Microsoft is connected later.
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO excel_message_sync (message_id, status) VALUES (%s, 'pending') ON CONFLICT (message_id) DO NOTHING",
+            (message_id,),
+        )
     if settings.excel_client_id and settings.excel_token_encryption_key:
         await _enqueue_job(conn, "sync_excel_message", {"message_id": message_id})
 
