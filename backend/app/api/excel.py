@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.auth import require_owner
+from app.db import pool
 from app.services.excel_online import (
     complete_device_login, excel_connection_status, start_device_login,
 )
@@ -35,3 +36,18 @@ async def complete(payload: DeviceCodeRequest) -> dict:
         return await complete_device_login(payload.device_code)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/sync-pending")
+async def sync_pending() -> dict:
+    """Queue messages received before Excel authorization or during an outage."""
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """INSERT INTO jobs (type, payload)
+                   SELECT 'sync_excel_message', jsonb_build_object('message_id', message_id::text)
+                   FROM excel_message_sync WHERE status <> 'synced'
+                   ORDER BY updated_at ASC LIMIT 500"""
+            )
+            queued = cur.rowcount
+        await conn.commit()
+    return {"status": "queued", "count": queued}
