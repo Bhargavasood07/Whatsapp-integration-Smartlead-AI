@@ -79,5 +79,7 @@ async def health() -> dict:
         "observe_only_mode": observe_only,
         "auto_send_enabled": auto_send,
         "local_demo_mode": settings.local_demo_mode,
+        "supabase_auth_enabled": settings.supabase_auth_enabled,
+        "excel_configured": settings.excel_configured,
         "model": settings.gemini_model,
     }

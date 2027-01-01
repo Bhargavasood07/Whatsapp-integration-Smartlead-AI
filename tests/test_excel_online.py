@@ -197,3 +197,82 @@ def test_excel_sync_durable_queue_inbox_and_graph_payload(tmp_path, monkeypatch)
         )
         assert inbox_failed.status_code == 200
         assert any(r["wamid"] == "wamid.excel.102" for r in inbox_failed.json()["items"])
+
+
+def test_device_code_fernet_encryption_and_messages_feed(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+    from app.db import pool
+
+    db_file = tmp_path / "excel_device.db"
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_file}")
+    monkeypatch.setattr(settings, "local_demo_mode", True)
+    monkeypatch.setattr(settings, "excel_client_id", "entra-app-client-999")
+    monkeypatch.setattr(settings, "ms_client_id", "")
+    monkeypatch.setattr(settings, "ms_refresh_token", "")
+    monkeypatch.setattr(settings, "excel_tenant_id", "organizations")
+    monkeypatch.setattr(settings, "excel_token_encryption_key", fernet_key)
+    monkeypatch.setattr(settings, "excel_workbook_path", "WA-SmartLead-Messages.xlsx")
+    monkeypatch.setattr(settings, "excel_table_name", "WhatsAppMessages")
+    monkeypatch.setattr(pool, "dialect", "postgres")
+
+    async def _fake_start(self):
+        return {
+            "user_code": "OM-123-XYZ",
+            "device_code": "dev_code_long_1234567890",
+            "verification_uri": "https://microsoft.com/devicelogin",
+            "expires_in": 900,
+            "interval": 5,
+            "message": "Enter OM-123-XYZ at https://microsoft.com/devicelogin",
+        }
+
+    async def _fake_complete(self, device_code: str):
+        assert device_code == "dev_code_long_1234567890"
+        await self.save_refresh_token(
+            "secret_ms_refresh_token_xyz",
+            account_email="ops@omission.in",
+            tenant_id="organizations",
+        )
+        return {"status": "connected", "message": "Microsoft Excel Online connected.", "account_email": "ops@omission.in"}
+
+    monkeypatch.setattr(ExcelOnlineService, "start_device_login", _fake_start)
+    monkeypatch.setattr(ExcelOnlineService, "complete_device_login", _fake_complete)
+
+    token, _ = create_access_token(settings.owner_email)
+    with TestClient(app) as client:
+        dc = client.post("/integrations/excel/device-code", headers={"Authorization": f"Bearer {token}"})
+        assert dc.status_code == 200
+        assert dc.json()["user_code"] == "OM-123-XYZ"
+
+        done = client.post(
+            "/integrations/excel/complete-device-login",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"device_code": "dev_code_long_1234567890"},
+        )
+        assert done.status_code == 200
+        assert done.json()["status"] == "connected"
+
+        st = client.get("/integrations/excel/status", headers={"Authorization": f"Bearer {token}"})
+        assert st.status_code == 200
+        assert st.json()["connected"] is True
+        assert st.json()["account_email"] == "ops@omission.in"
+
+        # Verify /chats/messages-feed returns seeded inbox messages
+        feed = client.get("/chats/messages-feed", headers={"Authorization": f"Bearer {token}"})
+        assert feed.status_code == 200
+        assert feed.json()["count"] >= 1
+
+        # Verify refresh token is encrypted at rest and round-trips through load_refresh_token
+        import asyncio
+
+        async def _check_db():
+            async with pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT refresh_token_ciphertext FROM excel_oauth_tokens WHERE id = 1")
+                    row = await cur.fetchone()
+                    assert row is not None
+                    assert row["refresh_token_ciphertext"] != "secret_ms_refresh_token_xyz"
+            decrypted = await excel_mod.excel_online_service.load_refresh_token()
+            assert decrypted == "secret_ms_refresh_token_xyz"
+
+        asyncio.run(_check_db())

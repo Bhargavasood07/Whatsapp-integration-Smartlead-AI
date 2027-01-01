@@ -1,10 +1,13 @@
 from functools import lru_cache
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # Resolve the repository-root .env even when API/worker starts from backend/.
+        env_file=Path(__file__).resolve().parents[2] / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -29,18 +32,36 @@ class Settings(BaseSettings):
     gemini_embedding_model: str = "gemini-embedding-001"
     gemini_embedding_dimensions: int = 768
 
-    # Supabase / Postgres
+    # Supabase / Postgres + Supabase Auth
     supabase_url: str = ""
+    supabase_publishable_key: str = ""
+    supabase_secret_key: str = ""
+    supabase_jwks_url: str = ""
     supabase_service_role_key: str = ""
     database_url: str = ""
+
+    @property
+    def supabase_auth_enabled(self) -> bool:
+        return bool(self.supabase_url and self.supabase_jwks_url)
+
+    @property
+    def supabase_admin_key(self) -> str:
+        return self.supabase_secret_key or self.supabase_service_role_key
 
     # Google Sheets CRM
     google_sheet_id: str = ""
     google_service_account_file: str = "credentials/google-service-account.json"
     google_sheet_tab: str = "Leads"
 
-    # Microsoft Excel Online (Graph API)
+    # Microsoft Excel Online (Graph API — Device Code + Optional Redirect Flow)
     excel_sync_enabled: bool = True
+    excel_client_id: str = ""
+    excel_tenant_id: str = "organizations"
+    excel_token_encryption_key: str = ""
+    excel_workbook_path: str = "WA-SmartLead-Messages.xlsx"
+    excel_table_name: str = "WhatsAppMessages"
+
+    # Legacy/optional Confidential Client aliases supported cleanly
     ms_client_id: str = ""
     ms_client_secret: str = ""
     ms_tenant_id: str = "organizations"
@@ -48,6 +69,45 @@ class Settings(BaseSettings):
     ms_refresh_token: str = ""
     ms_excel_file_path: str = "WA-SmartLead-Messages.xlsx"
     ms_excel_table_name: str = "WhatsAppMessages"
+
+    @property
+    def effective_excel_client_id(self) -> str:
+        return (self.excel_client_id or self.ms_client_id).strip()
+
+    @property
+    def effective_excel_tenant_id(self) -> str:
+        val = (self.excel_tenant_id or "").strip()
+        if val and val != "organizations":
+            return val
+        ms_val = (self.ms_tenant_id or "").strip()
+        return ms_val or val or "organizations"
+
+    @property
+    def effective_excel_workbook_path(self) -> str:
+        val = (self.excel_workbook_path or "").strip()
+        if val and val != "WA-SmartLead-Messages.xlsx":
+            return val
+        ms_val = (self.ms_excel_file_path or "").strip()
+        return ms_val or val or "WA-SmartLead-Messages.xlsx"
+
+    @property
+    def effective_excel_table_name(self) -> str:
+        val = (self.excel_table_name or "").strip()
+        if val and val != "WhatsAppMessages":
+            return val
+        ms_val = (self.ms_excel_table_name or "").strip()
+        return ms_val or val or "WhatsAppMessages"
+
+    @property
+    def excel_configured(self) -> bool:
+        return bool(
+            self.effective_excel_client_id
+            and (
+                self.excel_token_encryption_key.strip()
+                or self.ms_client_secret.strip()
+                or self.ms_refresh_token.strip()
+            )
+        )
 
     # n8n & FreeModel Workflows
     n8n_base_url: str = ""

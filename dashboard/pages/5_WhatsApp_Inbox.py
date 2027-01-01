@@ -10,7 +10,8 @@ api_client.require_login()
 
 ui_theme.render_hero(
     "WhatsApp Inbox & Excel Online Sync",
-    "Browse real-time incoming & outgoing WhatsApp messages alongside Microsoft Graph Excel Online sync status",
+    "Messages are stored in the database first. Microsoft Excel Online synchronization runs independently.",
+    '<span class="badge b-pos">Live Database Feed · Durable Excel Outbox</span>',
 )
 
 if st.session_state.get("inbox_flash"):
@@ -83,13 +84,13 @@ ui_theme.render_kpi_cards(
         {
             "label": "Excel Synced",
             "value": summary.get("synced", 0),
-            "hint": f"Table: {excel_st.get('ms_excel_table_name', 'WhatsAppMessages')}",
+            "hint": f"Table: {excel_st.get('table', 'WhatsAppMessages')}",
             "accent": "#34D399",
         },
         {
             "label": "Pending Sync",
             "value": summary.get("pending", 0),
-            "hint": "Waiting for worker / OAuth" if summary.get("pending", 0) else "Queue empty",
+            "hint": "Queued for Excel connection" if summary.get("pending", 0) else "Queue empty",
             "accent": "#FBBF24",
         },
         {
@@ -104,12 +105,12 @@ ui_theme.render_kpi_cards(
 tab_msgs, tab_excel = st.tabs(
     [
         f"📥 Incoming & Outgoing Messages ({len(items)})",
-        "📊 Microsoft Excel Online Setup (Work / School Account)",
+        "📊 Connect Microsoft Excel Online (Work / School Account)",
     ]
 )
 
 with tab_msgs:
-    act1, act2, act3 = st.columns([1.4, 1.4, 3])
+    act1, act2, act3 = st.columns([1.4, 1.8, 3])
     if act1.button("🔄 Refresh Inbox"):
         st.rerun()
     if act2.button("⬆️ Sync Pending to Excel Now", type="primary"):
@@ -124,7 +125,7 @@ with tab_msgs:
             st.error(f"Sync failed: {_err_txt(exc)}")
 
     if not items:
-        st.info("No messages match the current filters.")
+        st.info("No WhatsApp messages match the current filters.")
     else:
         df = pd.DataFrame(
             [
@@ -147,65 +148,100 @@ with tab_msgs:
         st.dataframe(df, width="stretch", hide_index=True)
 
 with tab_excel:
-    st.subheader("Connect Microsoft 365 Excel Online (`WA-SmartLead-Messages.xlsx`)")
-    st.warning(
-        "Microsoft Graph's Excel Workbook REST API (`/workbook/tables/WhatsAppMessages/rows/add`) supports **Microsoft 365 Work / School (OneDrive for Business & SharePoint)** accounts, "
-        "not personal consumer Outlook / Hotmail / OneDrive accounts."
-    )
+    st.subheader("Connect Microsoft Excel Online (`WA-SmartLead-Messages.xlsx`)")
+    if connected:
+        st.success(
+            f"Microsoft Excel Online connected · Workbook: {excel_st.get('workbook', 'WA-SmartLead-Messages.xlsx')} "
+            + (f"({excel_st['account_email']})" if excel_st.get("account_email") else "")
+        )
+    else:
+        st.warning(
+            "Microsoft Graph's Excel Workbook REST API supports **Microsoft 365 Work / School (OneDrive for Business / SharePoint)** accounts, "
+            "not personal Outlook / Hotmail / OneDrive accounts."
+        )
+
     st.write(
         {
-            "Microsoft Graph OAuth Status": "Connected (Refresh Token Stored)" if connected else "Needs Authorization",
+            "Microsoft OAuth Status": "Connected (Encrypted Refresh Token in DB)" if connected else "Needs Authorization",
             "Excel Sync Enabled": excel_st.get("excel_sync_enabled", True),
-            "Target Workbook": excel_st.get("ms_excel_file_path", "WA-SmartLead-Messages.xlsx"),
-            "Formatted Excel Table": excel_st.get("ms_excel_table_name", "WhatsAppMessages"),
+            "Fernet Encryption Key": "Configured" if excel_st.get("has_encryption_key") else "Auto-generated on save",
+            "Workbook Path": excel_st.get("workbook", "WA-SmartLead-Messages.xlsx"),
+            "Formatted Table": excel_st.get("table", "WhatsAppMessages"),
             "Columns": excel_st.get("columns", []),
         }
     )
 
-    with st.form("excel_oauth_config_form"):
-        e1, e2 = st.columns(2)
-        ms_client_id = e1.text_input("Microsoft Entra Application (Client) ID", placeholder="Paste Client ID from Azure / Entra App Registration")
-        ms_client_secret = e2.text_input("Client Secret (for Confidential Web App)", type="password", placeholder="Optional for Public Client; required for Web App")
-        e3, e4 = st.columns(2)
-        ms_tenant = e3.text_input("Tenant ID", value=excel_st.get("ms_tenant_id") or "organizations", help="Use 'organizations' or your Work/School Tenant GUID.")
-        ms_redirect = e4.text_input("OAuth Redirect URI", value=excel_st.get("ms_redirect_uri") or "http://localhost:8000/integrations/excel/callback")
-        e5, e6 = st.columns(2)
-        ms_file = e5.text_input("Workbook Path in OneDrive for Business", value=excel_st.get("ms_excel_file_path") or "WA-SmartLead-Messages.xlsx")
-        ms_table = e6.text_input("Formatted Table Name", value=excel_st.get("ms_excel_table_name") or "WhatsAppMessages")
-        sync_enabled = st.checkbox("Automatically append new WhatsApp messages to Excel Online in background worker", value=bool(excel_st.get("excel_sync_enabled", True)))
+    with st.expander("1. Configure Microsoft Entra Application (`EXCEL_CLIENT_ID`)", expanded=not bool(excel_st.get("oauth_app_configured"))):
+        with st.form("excel_oauth_config_form"):
+            e1, e2 = st.columns(2)
+            excel_client_id = e1.text_input("Microsoft Entra Client ID (`EXCEL_CLIENT_ID`)", placeholder="Paste Application (client) ID from Entra ID")
+            excel_tenant = e2.text_input("Tenant ID (`EXCEL_TENANT_ID`)", value=excel_st.get("excel_tenant_id") or "organizations")
+            e3, e4 = st.columns(2)
+            excel_wb = e3.text_input("Workbook Path (`EXCEL_WORKBOOK_PATH`)", value=excel_st.get("workbook") or "WA-SmartLead-Messages.xlsx")
+            excel_tbl = e4.text_input("Formatted Table Name (`EXCEL_TABLE_NAME`)", value=excel_st.get("table") or "WhatsAppMessages")
+            sync_enabled = st.checkbox(
+                "Automatically sync new WhatsApp messages to Excel Online in background worker",
+                value=bool(excel_st.get("excel_sync_enabled", True)),
+            )
 
-        if st.form_submit_button("💾 Save Microsoft Excel Configuration", type="primary"):
+            if st.form_submit_button("💾 Save Excel Settings (Auto-Generates Fernet Key if Unset)", type="primary"):
+                try:
+                    api_client.post(
+                        "/integrations/excel/configure",
+                        {
+                            "excel_sync_enabled": sync_enabled,
+                            "excel_client_id": excel_client_id.strip(),
+                            "excel_tenant_id": excel_tenant.strip(),
+                            "excel_workbook_path": excel_wb.strip(),
+                            "excel_table_name": excel_tbl.strip(),
+                            "auto_generate_encryption_key": True,
+                        },
+                    )
+                    st.session_state["inbox_flash"] = "Microsoft Excel Online configuration saved."
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save Excel settings: {_err_txt(exc)}")
+
+    st.markdown("### 2. Recommended Device-Code Sign-In (Public Client · No Client Secret Required)")
+    d_col1, d_col2 = st.columns(2)
+    with d_col1:
+        if st.button("🔐 Generate Microsoft Sign-In Code (`Files.ReadWrite`)", type="primary"):
             try:
-                api_client.post(
-                    "/integrations/excel/configure",
-                    {
-                        "excel_sync_enabled": sync_enabled,
-                        "ms_client_id": ms_client_id.strip(),
-                        "ms_client_secret": ms_client_secret.strip(),
-                        "ms_tenant_id": ms_tenant.strip(),
-                        "ms_redirect_uri": ms_redirect.strip(),
-                        "ms_excel_file_path": ms_file.strip(),
-                        "ms_excel_table_name": ms_table.strip(),
-                    },
+                login = api_client.post("/integrations/excel/device-code")
+                st.session_state["excel_device_code"] = login["device_code"]
+                st.session_state["excel_user_code"] = login["user_code"]
+                st.session_state["excel_verify_uri"] = login.get("verification_uri") or "https://microsoft.com/devicelogin"
+                st.info(login.get("message") or "Open Microsoft sign-in and enter the code below.")
+            except Exception as exc:
+                st.error(f"Could not start Microsoft device login: {_err_txt(exc)}")
+
+    if st.session_state.get("excel_user_code"):
+        st.code(st.session_state["excel_user_code"], language=None)
+        st.markdown(f"[Open Microsoft Sign-In]({st.session_state.get('excel_verify_uri', 'https://microsoft.com/devicelogin')})")
+        if st.button("✅ I've Approved Access — Finish Connection"):
+            try:
+                result = api_client.post(
+                    "/integrations/excel/complete-device-login",
+                    {"device_code": st.session_state["excel_device_code"]},
                 )
-                st.session_state["inbox_flash"] = "Microsoft Excel configuration saved."
+                if result.get("status") == "connected":
+                    pending = api_client.post("/integrations/excel/sync-pending", {"run_now": False})
+                    st.session_state["inbox_flash"] = (
+                        f"{result.get('message', 'Connected!')} Pending messages queued for sync: {pending.get('count', 0)}"
+                    )
+                    st.session_state.pop("excel_device_code", None)
+                    st.session_state.pop("excel_user_code", None)
+                    st.rerun()
+                else:
+                    st.info(result.get("message", "Approval is still pending. Try again shortly."))
+            except Exception as exc:
+                st.error(_err_txt(exc))
+
+    with d_col2:
+        if st.button("📄 Create / Verify `WA-SmartLead-Messages.xlsx` Workbook"):
+            try:
+                prov = api_client.post("/integrations/excel/provision-workbook", {})
+                st.session_state["inbox_flash"] = f"Workbook check: {prov.get('status')} (created={prov.get('created')})."
                 st.rerun()
             except Exception as exc:
-                st.error(f"Could not save Excel config: {_err_txt(exc)}")
-
-    col_auth, col_prov = st.columns(2)
-    if col_auth.button("🔐 Generate Microsoft Sign-In Link (`Files.ReadWrite`)"):
-        try:
-            auth = api_client.get("/integrations/excel/auth-url")
-            st.markdown(f"[Click here to Authorize Microsoft 365 Work/School Account]({auth['auth_url']})")
-            st.code(auth["auth_url"], language="text")
-        except Exception as exc:
-            st.error(f"Configure MS Client ID first: {_err_txt(exc)}")
-
-    if col_prov.button("📄 Create / Verify `WA-SmartLead-Messages.xlsx` Workbook"):
-        try:
-            prov = api_client.post("/integrations/excel/provision-workbook", {})
-            st.session_state["inbox_flash"] = f"Excel workbook status: {prov.get('status')} (created={prov.get('created')})."
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Workbook check failed: {_err_txt(exc)}")
+                st.error(f"Workbook verification failed: {_err_txt(exc)}")

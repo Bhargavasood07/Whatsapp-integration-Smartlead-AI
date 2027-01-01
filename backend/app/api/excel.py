@@ -1,4 +1,4 @@
-"""Microsoft Excel Online OAuth2, workbook provisioning & sync endpoints."""
+"""Microsoft Excel Online OAuth2 (Device Code + Redirect), workbook provisioning & sync endpoints."""
 
 import logging
 from typing import Any
@@ -16,6 +16,7 @@ from app.services.excel_online import (
     ExcelPersonalAccountError,
     ExcelSyncError,
     excel_online_service,
+    generate_fernet_key,
 )
 from app.workers.message_worker import _enqueue_job, _process_sync_excel
 
@@ -25,17 +26,28 @@ router = APIRouter(prefix="/integrations/excel", tags=["excel-online"])
 
 class ExcelConfigureRequest(BaseModel):
     excel_sync_enabled: bool = True
+    excel_client_id: str = Field("", max_length=200)
+    excel_tenant_id: str = Field("", max_length=120)
+    excel_token_encryption_key: str = Field("", max_length=200)
+    excel_workbook_path: str = Field("", max_length=300)
+    excel_table_name: str = Field("", max_length=120)
+    # Optional aliases supported for MS_* clients
     ms_client_id: str = Field("", max_length=200)
     ms_client_secret: str = Field("", max_length=400)
-    ms_tenant_id: str = Field("organizations", max_length=120)
+    ms_tenant_id: str = Field("", max_length=120)
     ms_redirect_uri: str = Field("http://localhost:8000/integrations/excel/callback", max_length=400)
     ms_refresh_token: str = Field("", max_length=2000)
-    ms_excel_file_path: str = Field("WA-SmartLead-Messages.xlsx", min_length=1, max_length=300)
-    ms_excel_table_name: str = Field("WhatsAppMessages", min_length=1, max_length=120)
+    ms_excel_file_path: str = Field("", max_length=300)
+    ms_excel_table_name: str = Field("", max_length=120)
+    auto_generate_encryption_key: bool = True
+
+
+class DeviceCodeRequest(BaseModel):
+    device_code: str = Field(min_length=10, max_length=4096)
 
 
 class SyncPendingRequest(BaseModel):
-    limit: int = Field(50, ge=1, le=200)
+    limit: int = Field(100, ge=1, le=500)
     include_failed: bool = True
     run_now: bool = True
 
@@ -44,34 +56,52 @@ class SyncPendingRequest(BaseModel):
 async def excel_status() -> dict[str, Any]:
     counts = {"pending": 0, "synced": 0, "failed": 0, "skipped": 0}
     recent_errors: list[dict[str, Any]] = []
-    async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT excel_sync_status AS st, COUNT(*) AS cnt FROM messages GROUP BY excel_sync_status"
-            )
-            for row in await cur.fetchall():
-                key = str(row.get("st") or "pending")
-                counts[key] = int(row.get("cnt") or 0)
+    conn_info = await excel_online_service.is_connected_db()
 
-            await cur.execute(
-                """
-                SELECT m.id, m.wamid, c.phone, m.excel_last_error, m.excel_sync_attempts, m.sent_at
-                FROM messages m
-                JOIN contacts c ON c.id = m.contact_id
-                WHERE m.excel_sync_status = 'failed'
-                ORDER BY m.sent_at DESC LIMIT 5
-                """
-            )
-            recent_errors = await cur.fetchall()
+    if pool.is_open:
+        async with pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT COALESCE(ems.status, m.excel_sync_status, 'pending') AS st, COUNT(*) AS cnt
+                    FROM messages m
+                    LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
+                    GROUP BY COALESCE(ems.status, m.excel_sync_status, 'pending')
+                    """
+                )
+                for row in await cur.fetchall():
+                    key = str(row.get("st") or "pending")
+                    counts[key] = int(row.get("cnt") or 0)
+
+                await cur.execute(
+                    """
+                    SELECT m.id, m.wamid, c.phone,
+                           COALESCE(ems.last_error, m.excel_last_error) AS excel_last_error,
+                           COALESCE(ems.attempts, m.excel_sync_attempts) AS excel_sync_attempts,
+                           m.sent_at
+                    FROM messages m
+                    JOIN contacts c ON c.id = m.contact_id
+                    LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
+                    WHERE COALESCE(ems.status, m.excel_sync_status, 'pending') = 'failed'
+                    ORDER BY m.sent_at DESC LIMIT 5
+                    """
+                )
+                recent_errors = await cur.fetchall()
 
     return {
         "excel_sync_enabled": bool(settings.excel_sync_enabled),
         "oauth_app_configured": excel_online_service.is_oauth_app_configured(),
-        "connected": excel_online_service.is_connected(),
-        "ms_tenant_id": settings.ms_tenant_id,
+        "has_encryption_key": excel_online_service.has_encryption_key(),
+        "connected": conn_info["connected"],
+        "connected_at": conn_info.get("connected_at"),
+        "account_email": conn_info.get("account_email", ""),
+        "excel_tenant_id": settings.effective_excel_tenant_id,
+        "workbook": settings.effective_excel_workbook_path,
+        "table": settings.effective_excel_table_name,
+        "ms_tenant_id": settings.effective_excel_tenant_id,
         "ms_redirect_uri": settings.ms_redirect_uri,
-        "ms_excel_file_path": settings.ms_excel_file_path,
-        "ms_excel_table_name": settings.ms_excel_table_name,
+        "ms_excel_file_path": settings.effective_excel_workbook_path,
+        "ms_excel_table_name": settings.effective_excel_table_name,
         "columns": list(EXCEL_COLUMNS),
         "sync_counts": counts,
         "recent_errors": recent_errors,
@@ -80,30 +110,77 @@ async def excel_status() -> dict[str, Any]:
 
 @router.post("/configure", dependencies=[Depends(require_owner)])
 async def configure_excel(payload: ExcelConfigureRequest) -> dict[str, Any]:
+    client_id = (payload.excel_client_id or payload.ms_client_id).strip()
+    tenant_id = (payload.excel_tenant_id or payload.ms_tenant_id or "organizations").strip()
+    workbook_path = (payload.excel_workbook_path or payload.ms_excel_file_path or "WA-SmartLead-Messages.xlsx").strip()
+    table_name = (payload.excel_table_name or payload.ms_excel_table_name or "WhatsAppMessages").strip()
+
     updates: dict[str, str] = {
         "EXCEL_SYNC_ENABLED": "true" if payload.excel_sync_enabled else "false",
-        "MS_TENANT_ID": payload.ms_tenant_id.strip() or "organizations",
+        "EXCEL_TENANT_ID": tenant_id,
+        "MS_TENANT_ID": tenant_id,
         "MS_REDIRECT_URI": payload.ms_redirect_uri.strip() or "http://localhost:8000/integrations/excel/callback",
-        "MS_EXCEL_FILE_PATH": payload.ms_excel_file_path.strip(),
-        "MS_EXCEL_TABLE_NAME": payload.ms_excel_table_name.strip(),
+        "EXCEL_WORKBOOK_PATH": workbook_path,
+        "MS_EXCEL_FILE_PATH": workbook_path,
+        "EXCEL_TABLE_NAME": table_name,
+        "MS_EXCEL_TABLE_NAME": table_name,
     }
-    if payload.ms_client_id.strip():
-        updates["MS_CLIENT_ID"] = payload.ms_client_id.strip()
+    if client_id:
+        updates["EXCEL_CLIENT_ID"] = client_id
+        updates["MS_CLIENT_ID"] = client_id
     if payload.ms_client_secret.strip():
         updates["MS_CLIENT_SECRET"] = payload.ms_client_secret.strip()
+    if payload.excel_token_encryption_key.strip():
+        updates["EXCEL_TOKEN_ENCRYPTION_KEY"] = payload.excel_token_encryption_key.strip()
+    elif payload.auto_generate_encryption_key and not settings.excel_token_encryption_key.strip():
+        updates["EXCEL_TOKEN_ENCRYPTION_KEY"] = generate_fernet_key()
     if payload.ms_refresh_token.strip():
         updates["MS_REFRESH_TOKEN"] = payload.ms_refresh_token.strip()
 
     written = persist_env_updates(updates)
     excel_online_service._cached_access_token = ""
     excel_online_service._cached_expires_at = 0.0
+    conn_info = await excel_online_service.is_connected_db()
     return {
         "status": "updated",
         "excel_sync_enabled": settings.excel_sync_enabled,
         "oauth_app_configured": excel_online_service.is_oauth_app_configured(),
-        "connected": excel_online_service.is_connected(),
+        "has_encryption_key": excel_online_service.has_encryption_key(),
+        "connected": conn_info["connected"],
         "updated_files": written,
     }
+
+
+@router.post("/device-code", dependencies=[Depends(require_owner)])
+async def start_microsoft_device_code() -> dict[str, Any]:
+    """Start Microsoft OAuth2 Device Code login (`Files.ReadWrite` + `User.Read`)."""
+    try:
+        data = await excel_online_service.start_device_login()
+        return {
+            key: data.get(key)
+            for key in (
+                "user_code",
+                "device_code",
+                "verification_uri",
+                "verification_uri_complete",
+                "message",
+                "expires_in",
+                "interval",
+            )
+        }
+    except ExcelSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/complete-device-login", dependencies=[Depends(require_owner)])
+async def complete_microsoft_device_login(payload: DeviceCodeRequest) -> dict[str, Any]:
+    """Complete Microsoft Device Code login and store Fernet-encrypted token in DB."""
+    try:
+        if not excel_online_service.has_encryption_key():
+            persist_env_updates({"EXCEL_TOKEN_ENCRYPTION_KEY": generate_fernet_key()})
+        return await excel_online_service.complete_device_login(payload.device_code)
+    except ExcelSyncError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/auth-url", dependencies=[Depends(require_owner)])
@@ -121,13 +198,9 @@ async def microsoft_oauth_callback(
     error: str | None = Query(default=None),
     error_description: str | None = Query(default=None),
 ) -> HTMLResponse:
-    """Delegated OAuth callback storing `MS_REFRESH_TOKEN` exclusively on the backend."""
+    """Delegated OAuth web callback storing encrypted refresh token exclusively on backend."""
     if error:
-        msg = error_description or error
-        return HTMLResponse(
-            f"<h2>Microsoft Authorization Failed</h2><p>{msg}</p>",
-            status_code=400,
-        )
+        return HTMLResponse(f"<h2>Microsoft Authorization Failed</h2><p>{error_description or error}</p>", status_code=400)
     if not code:
         return HTMLResponse("<h2>Missing authorization code.</h2>", status_code=400)
 
@@ -136,7 +209,7 @@ async def microsoft_oauth_callback(
     except ExcelSyncError as exc:
         return HTMLResponse(f"<h2>OAuth Token Exchange Error</h2><p>{exc}</p>", status_code=400)
 
-    if tok.get("refresh_token"):
+    if tok.get("refresh_token") and not excel_online_service.has_encryption_key():
         persist_env_updates({"MS_REFRESH_TOKEN": tok["refresh_token"]})
 
     acct_warn = ""
@@ -151,7 +224,7 @@ async def microsoft_oauth_callback(
         <html><body style='font-family:sans-serif;padding:24px;'>
             <h2>Microsoft Excel Online Connected</h2>
             <p>Account: <strong>{tok.get('account_email') or 'Authorized Microsoft User'}</strong></p>
-            <p>Refresh token stored securely on the backend.</p>
+            <p>Refresh token encrypted and stored securely on the backend.</p>
             {acct_warn}
             <p>Return to SmartLead → <strong>WhatsApp Inbox</strong> and click <strong>Create / Verify Excel Workbook</strong>.</p>
         </body></html>
@@ -179,9 +252,11 @@ async def sync_pending_messages(payload: SyncPendingRequest | None = None) -> di
         async with conn.cursor() as cur:
             await cur.execute(
                 f"""
-                SELECT id FROM messages
-                WHERE excel_sync_status IN ({placeholders})
-                ORDER BY sent_at ASC
+                SELECT m.id
+                FROM messages m
+                LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
+                WHERE COALESCE(ems.status, m.excel_sync_status, 'pending') IN ({placeholders})
+                ORDER BY m.sent_at ASC
                 LIMIT %s
                 """,
                 (*statuses, req.limit),
@@ -191,9 +266,16 @@ async def sync_pending_messages(payload: SyncPendingRequest | None = None) -> di
 
         if not req.run_now:
             for mid in msg_ids:
-                await _enqueue_job(conn, "sync_excel", {"message_id": mid})
+                await _enqueue_job(conn, "sync_excel_message", {"message_id": mid})
             await conn.commit()
-            return {"status": "queued", "queued_count": len(msg_ids), "synced": 0, "failed": 0, "pending": len(msg_ids)}
+            return {
+                "status": "queued",
+                "count": len(msg_ids),
+                "queued_count": len(msg_ids),
+                "synced": 0,
+                "failed": 0,
+                "pending": len(msg_ids),
+            }
 
     synced = 0
     failed = 0
@@ -208,6 +290,10 @@ async def sync_pending_messages(payload: SyncPendingRequest | None = None) -> di
                 st = res.get("status")
                 if st == "synced":
                     synced += 1
+                elif st == "failed":
+                    failed += 1
+                    if res.get("reason"):
+                        last_error = str(res["reason"])
                 elif st == "pending":
                     pending += 1
                     if res.get("reason"):
@@ -219,6 +305,7 @@ async def sync_pending_messages(payload: SyncPendingRequest | None = None) -> di
 
     return {
         "status": "completed",
+        "count": len(msg_ids),
         "processed": len(msg_ids),
         "synced": synced,
         "failed": failed,

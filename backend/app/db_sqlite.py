@@ -177,6 +177,25 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value      TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS excel_oauth_tokens (
+    id                       INTEGER PRIMARY KEY CHECK (id = 1),
+    refresh_token_ciphertext TEXT NOT NULL,
+    account_email            TEXT,
+    tenant_id                TEXT,
+    connected_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at               TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS excel_message_sync (
+    message_id TEXT PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+    status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'synced', 'failed', 'skipped')),
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    row_index  INTEGER,
+    synced_at  TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
 """
 
 _CAST_RE = re.compile(r"::(?:jsonb|vector|uuid\[\]|uuid|int|text)", re.IGNORECASE)
@@ -514,6 +533,14 @@ def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE messages ADD COLUMN excel_synced_at TEXT")
     if "excel_row_index" not in msg_cols:
         conn.execute("ALTER TABLE messages ADD COLUMN excel_row_index INTEGER")
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO excel_message_sync (message_id, status, attempts, row_index, synced_at, last_error)
+        SELECT id, COALESCE(excel_sync_status, 'pending'), COALESCE(excel_sync_attempts, 0),
+               excel_row_index, excel_synced_at, excel_last_error
+        FROM messages
+        """
+    )
     conn.commit()
 
 

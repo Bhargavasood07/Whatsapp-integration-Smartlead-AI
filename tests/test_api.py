@@ -763,3 +763,71 @@ def test_freemodel_workflow_native_and_cloud_endpoints(tmp_path, monkeypatch):
         assert rc.status_code == 200
         assert rc.json()["execution_mode"] == "cloud"
         assert rc.json()["cloud_response"]["runId"] == "run_fm_99"
+
+
+def test_supabase_auth_token_is_accepted_for_configured_owner(monkeypatch):
+    from fastapi import HTTPException
+    from app import auth as auth_module
+    from app.auth import authenticate_owner_token
+
+    monkeypatch.setattr(settings, "owner_email", "owner@omission.in")
+    monkeypatch.setattr(auth_module, "_decode_local_token", lambda _token: None)
+    monkeypatch.setattr(
+        auth_module,
+        "_decode_supabase_token",
+        lambda _token: {
+            "sub": "user-123",
+            "email": "OWNER@OMISSION.IN",
+            "role": "authenticated",
+        },
+    )
+
+    payload = authenticate_owner_token("supabase-user-access-token")
+
+    assert payload["role"] == "owner"
+    assert payload["auth_provider"] == "supabase"
+    assert payload["sub"] == "user-123"
+
+
+def test_supabase_auth_token_is_rejected_for_non_owner(monkeypatch):
+    from fastapi import HTTPException
+    from app import auth as auth_module
+    from app.auth import authenticate_owner_token
+
+    monkeypatch.setattr(settings, "owner_email", "owner@omission.in")
+    monkeypatch.setattr(auth_module, "_decode_local_token", lambda _token: None)
+    monkeypatch.setattr(
+        auth_module,
+        "_decode_supabase_token",
+        lambda _token: {
+            "sub": "user-456",
+            "email": "another-user@example.com",
+            "role": "authenticated",
+        },
+    )
+
+    try:
+        authenticate_owner_token("other-user-access-token")
+        assert False, "Expected HTTPException 403"
+    except HTTPException as exc:
+        assert exc.status_code == 403
+
+
+def test_supabase_admin_client_prefers_new_secret_key(monkeypatch):
+    from app.services import supabase_client
+
+    calls = []
+    monkeypatch.setattr(settings, "supabase_url", "https://project.supabase.co")
+    monkeypatch.setattr(settings, "supabase_secret_key", "sb_secret_test")
+    monkeypatch.setattr(settings, "supabase_service_role_key", "legacy_key")
+    monkeypatch.setattr(
+        supabase_client,
+        "create_client",
+        lambda url, key: calls.append((url, key)) or "fake-admin-client",
+    )
+    supabase_client.get_supabase_admin_client.cache_clear()
+    try:
+        assert supabase_client.get_supabase_admin_client() == "fake-admin-client"
+        assert calls == [("https://project.supabase.co", "sb_secret_test")]
+    finally:
+        supabase_client.get_supabase_admin_client.cache_clear()

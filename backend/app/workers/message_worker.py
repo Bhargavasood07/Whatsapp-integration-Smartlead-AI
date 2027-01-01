@@ -310,6 +310,14 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
             return
 
         message_id = str(inserted["id"])
+        await cur.execute(
+            """
+            INSERT INTO excel_message_sync (message_id, status)
+            VALUES (%s, 'pending')
+            ON CONFLICT (message_id) DO NOTHING
+            """,
+            (message_id,),
+        )
 
     if settings.freemodel_execution_mode in ("cloud", "hybrid") and settings.freemodel_api_key:
         try:
@@ -386,8 +394,17 @@ async def _handle_echo(conn: Any, raw_event: dict[str, Any]) -> None:
             """,
             (wamid, contact_id, body, msg_type, sent_at),
         )
-        if await cur.fetchone() is None:
+        echo_row = await cur.fetchone()
+        if echo_row is None:
             return
+        await cur.execute(
+            """
+            INSERT INTO excel_message_sync (message_id, status)
+            VALUES (%s, 'pending')
+            ON CONFLICT (message_id) DO NOTHING
+            """,
+            (str(echo_row["id"]),),
+        )
 
         _, observe_only, _ = await get_runtime_mode(conn)
         if not observe_only:
@@ -889,15 +906,18 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT id FROM messages
-                WHERE contact_id = %s AND excel_sync_status = 'pending'
-                ORDER BY sent_at ASC LIMIT 20
+                SELECT m.id
+                FROM messages m
+                LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
+                WHERE m.contact_id = %s
+                  AND COALESCE(ems.status, m.excel_sync_status, 'pending') = 'pending'
+                ORDER BY m.sent_at ASC LIMIT 20
                 """,
                 (contact_id,),
             )
             pending_msgs = await cur.fetchall()
         for pm in pending_msgs:
-            await _enqueue_job(conn, "sync_excel", {"message_id": str(pm["id"])})
+            await _enqueue_job(conn, "sync_excel_message", {"message_id": str(pm["id"])})
 
 
 async def _process_send_message(conn: Any, payload: dict[str, Any]) -> None:
@@ -969,6 +989,72 @@ async def _process_send_message(conn: Any, payload: dict[str, Any]) -> None:
         await _enqueue_job(conn, "sync_excel", {"message_id": str(out_msg["id"])})
 
 
+async def _update_excel_sync_state(
+    conn: Any,
+    *,
+    message_id: str,
+    status: str,
+    increment_attempt: bool = False,
+    last_error: str | None = None,
+    row_index: int | None = None,
+    synced: bool = False,
+) -> None:
+    """Keep both `excel_message_sync` and `messages` Excel tracking columns in lockstep."""
+    async with conn.cursor() as cur:
+        if synced:
+            await cur.execute(
+                """
+                UPDATE messages
+                SET excel_sync_status = 'synced',
+                    excel_sync_attempts = excel_sync_attempts + 1,
+                    excel_synced_at = NOW(),
+                    excel_last_error = NULL,
+                    excel_row_index = %s
+                WHERE id = %s
+                """,
+                (row_index, message_id),
+            )
+            await cur.execute(
+                """
+                INSERT INTO excel_message_sync (message_id, status, attempts, row_index, synced_at, last_error, updated_at)
+                VALUES (%s, 'synced', 1, %s, NOW(), NULL, NOW())
+                ON CONFLICT (message_id) DO UPDATE SET
+                    status = 'synced',
+                    attempts = excel_message_sync.attempts + 1,
+                    row_index = EXCLUDED.row_index,
+                    synced_at = NOW(),
+                    last_error = NULL,
+                    updated_at = NOW()
+                """,
+                (message_id, row_index),
+            )
+            return
+
+        attempt_delta = 1 if increment_attempt else 0
+        await cur.execute(
+            """
+            UPDATE messages
+            SET excel_sync_status = %s,
+                excel_sync_attempts = excel_sync_attempts + %s,
+                excel_last_error = %s
+            WHERE id = %s
+            """,
+            (status, attempt_delta, last_error, message_id),
+        )
+        await cur.execute(
+            """
+            INSERT INTO excel_message_sync (message_id, status, attempts, last_error, updated_at)
+            VALUES (%s, %s, %s, %s, NOW())
+            ON CONFLICT (message_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                attempts = excel_message_sync.attempts + %s,
+                last_error = EXCLUDED.last_error,
+                updated_at = NOW()
+            """,
+            (message_id, status, attempt_delta, last_error, attempt_delta),
+        )
+
+
 async def _process_sync_excel(conn: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Append a stored WhatsApp message row to Excel Online (`WhatsAppMessages` table)."""
     message_id = str(payload.get("message_id") or "")
@@ -979,11 +1065,13 @@ async def _process_sync_excel(conn: Any, payload: dict[str, Any]) -> dict[str, A
         await cur.execute(
             """
             SELECT m.id, m.wamid, m.body, m.raw_type, m.direction, m.sent_at,
-                   m.excel_sync_status, c.name AS customer_name, c.phone AS phone_number,
+                   COALESCE(ems.status, m.excel_sync_status, 'pending') AS excel_sync_status,
+                   c.name AS customer_name, c.phone AS phone_number,
                    COALESCE(l.score, 'Cold') AS lead_score
             FROM messages m
             JOIN contacts c ON c.id = m.contact_id
             LEFT JOIN leads l ON l.contact_id = c.id
+            LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
             WHERE m.id = %s
             """,
             (message_id,),
@@ -997,24 +1085,17 @@ async def _process_sync_excel(conn: Any, payload: dict[str, Any]) -> dict[str, A
         return {"status": "synced", "deduplicated": True}
 
     if not settings.excel_sync_enabled:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "UPDATE messages SET excel_sync_status = 'skipped' WHERE id = %s",
-                (message_id,),
-            )
+        await _update_excel_sync_state(conn, message_id=message_id, status="skipped")
         return {"status": "skipped", "reason": "excel_sync_disabled"}
 
-    if not excel_online_service.is_connected():
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                UPDATE messages
-                SET excel_sync_status = 'pending',
-                    excel_last_error = %s
-                WHERE id = %s
-                """,
-                ("Microsoft Excel Online not authorized yet (set MS_CLIENT_ID & complete OAuth).", message_id),
-            )
+    conn_state = await excel_online_service.is_connected_db()
+    if not conn_state["connected"]:
+        await _update_excel_sync_state(
+            conn,
+            message_id=message_id,
+            status="pending",
+            last_error="Microsoft Excel Online not authorized yet (configure EXCEL_CLIENT_ID & complete Microsoft sign-in).",
+        )
         return {"status": "pending", "reason": "Microsoft OAuth not yet connected"}
 
     unique_msg_key = str(row.get("wamid") or row["id"])
@@ -1038,46 +1119,33 @@ async def _process_sync_excel(conn: Any, payload: dict[str, Any]) -> dict[str, A
             lead_score=str(row.get("lead_score") or "Cold"),
         )
     except ExcelPersonalAccountError as exc:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                UPDATE messages
-                SET excel_sync_status = 'failed',
-                    excel_sync_attempts = excel_sync_attempts + 1,
-                    excel_last_error = %s
-                WHERE id = %s
-                """,
-                (str(exc)[:1000], message_id),
-            )
+        await _update_excel_sync_state(
+            conn,
+            message_id=message_id,
+            status="failed",
+            increment_attempt=True,
+            last_error=str(exc)[:1000],
+        )
         return {"status": "failed", "reason": str(exc)}
     except Exception as exc:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                UPDATE messages
-                SET excel_sync_status = 'failed',
-                    excel_sync_attempts = excel_sync_attempts + 1,
-                    excel_last_error = %s
-                WHERE id = %s
-                """,
-                (str(exc)[:1000], message_id),
-            )
+        await _update_excel_sync_state(
+            conn,
+            message_id=message_id,
+            status="failed",
+            increment_attempt=True,
+            last_error=str(exc)[:1000],
+        )
         await conn.commit()
         raise
 
-    async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            UPDATE messages
-            SET excel_sync_status = 'synced',
-                excel_sync_attempts = excel_sync_attempts + 1,
-                excel_synced_at = NOW(),
-                excel_last_error = NULL,
-                excel_row_index = %s
-            WHERE id = %s
-            """,
-            (res.get("index"), message_id),
-        )
+    await _update_excel_sync_state(
+        conn,
+        message_id=message_id,
+        status="synced",
+        increment_attempt=True,
+        row_index=res.get("index"),
+        synced=True,
+    )
     return {"status": "synced", "row_index": res.get("index")}
 
 
@@ -1110,7 +1178,7 @@ async def dispatch_job(conn: Any, job: dict[str, Any]) -> None:
         await _process_generate_reply(conn, payload)
     elif job_type == "send_message":
         await _process_send_message(conn, payload)
-    elif job_type == "sync_excel":
+    elif job_type in ("sync_excel", "sync_excel_message"):
         await _process_sync_excel(conn, payload)
     elif job_type == "daily_digest":
         await _process_daily_digest(conn, payload)

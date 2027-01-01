@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -9,6 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import settings
 
+logger = logging.getLogger(__name__)
 security = HTTPBearer(auto_error=False)
 
 
@@ -45,6 +47,64 @@ def create_access_token(email: str) -> tuple[str, datetime]:
     return token, expires
 
 
+def _decode_local_token(token: str) -> dict | None:
+    """Validate the app's existing owner JWT."""
+    try:
+        return jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return None
+
+
+def _decode_supabase_token(token: str) -> dict | None:
+    """Validate a Supabase Auth access token using the project's remote JWKS."""
+    if not settings.supabase_auth_enabled:
+        return None
+
+    issuer = f"{settings.supabase_url.rstrip('/')}/auth/v1"
+    try:
+        jwks_client = jwt.PyJWKClient(settings.supabase_jwks_url)
+        signing_key = jwks_client.get_signing_key_from_jwt(token)
+        return jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["ES256", "RS256"],
+            audience="authenticated",
+            issuer=issuer,
+            options={"require": ["exp", "iat", "sub"]},
+        )
+    except Exception as exc:
+        logger.debug("Supabase access-token validation failed (%s).", type(exc).__name__)
+        return None
+
+
+def authenticate_owner_token(token: str) -> dict:
+    """Accept the local owner JWT or a Supabase Auth token for OWNER_EMAIL."""
+    local_payload = _decode_local_token(token)
+    if local_payload is not None:
+        if local_payload.get("role") != "owner":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions",
+            )
+        return local_payload
+
+    supabase_payload = _decode_supabase_token(token)
+    if supabase_payload is not None:
+        token_email = str(supabase_payload.get("email") or "").strip().casefold()
+        owner_email = settings.owner_email.strip().casefold()
+        if not owner_email or not token_email or token_email != owner_email:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Supabase user is not the configured owner",
+            )
+        return {**supabase_payload, "role": "owner", "auth_provider": "supabase"}
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired token",
+    )
+
+
 def require_owner(
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ) -> dict:
@@ -53,18 +113,4 @@ def require_owner(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
-    try:
-        payload = jwt.decode(
-            credentials.credentials, settings.jwt_secret, algorithms=["HS256"]
-        )
-    except jwt.PyJWTError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
-        )
-    if payload.get("role") != "owner":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient permissions",
-        )
-    return payload
+    return authenticate_owner_token(credentials.credentials)
