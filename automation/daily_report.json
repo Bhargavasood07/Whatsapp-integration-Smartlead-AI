@@ -1,0 +1,49 @@
+{
+  "name": "WA-SmartLead - Daily Digest Report",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {"interval": [{"field": "cronExpression", "expression": "0 9 * * *"}]}
+      },
+      "id": "node-daily-cron",
+      "name": "Daily 9 AM IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (SELECT COUNT(*) FROM messages WHERE direction='inbound' AND sent_at >= NOW() - INTERVAL '24 hours') AS inbound_24h, (SELECT COUNT(*) FROM leads WHERE score='Hot' AND stage NOT IN ('Converted','Lost')) AS hot_leads, (SELECT COUNT(*) FROM leads WHERE score='Warm' AND stage NOT IN ('Converted','Lost')) AS warm_leads, (SELECT COUNT(*) FROM jobs WHERE status='failed') AS failed_jobs;"
+      },
+      "id": "node-daily-stats",
+      "name": "Collect Daily Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{$env.ALERT_FROM_EMAIL}}",
+        "toEmail": "={{$env.OWNER_EMAIL}}",
+        "subject": "WA-SmartLead AI — Daily Summary",
+        "text": "=Last 24 hours:\n- Inbound messages: {{$json.inbound_24h}}\n- Pending drafts awaiting approval: {{$json.pending_drafts}}\n- Open Hot leads: {{$json.hot_leads}}\n- Open Warm leads: {{$json.warm_leads}}\n- Failed jobs (check replay): {{$json.failed_jobs}}"
+      },
+      "id": "node-daily-email",
+      "name": "Email Daily Digest",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [700, 300]
+    }
+  ],
+  "connections": {
+    "Daily 9 AM IST": {
+      "main": [[{"node": "Collect Daily Metrics", "type": "main", "index": 0}]]
+    },
+    "Collect Daily Metrics": {
+      "main": [[{"node": "Email Daily Digest", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}

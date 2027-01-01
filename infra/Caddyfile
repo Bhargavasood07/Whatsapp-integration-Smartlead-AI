@@ -1,0 +1,26 @@
+{$DOMAIN} {
+    encode gzip
+
+    # Public webhook & health endpoints routed to FastAPI
+    handle /webhooks/* {
+        reverse_proxy api:8000
+    }
+    handle /health {
+        reverse_proxy api:8000
+    }
+
+    # Authenticated API routes
+    handle_path /api/* {
+        reverse_proxy api:8000
+    }
+
+    # n8n automation UI & webhooks (protect with strong auth)
+    handle_path /n8n/* {
+        reverse_proxy n8n:5678
+    }
+
+    # Streamlit owner dashboard at root
+    handle {
+        reverse_proxy dashboard:8501
+    }
+}

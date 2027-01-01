@@ -1,79 +1,91 @@
-# WA SmartLead AI — O-Mission Crafting
+# WA-SmartLead AI — O-Mission Crafting
 
-WhatsApp Cloud API message capture, AI insights, editable remarks, follow-up management, and an integrated Web Dashboard served directly by FastAPI.
+WhatsApp Business AI lead tracking, conversation capture, AI analysis, and **Microsoft Excel Online Synchronization** implemented with FastAPI, background durable worker queues, Supabase PostgreSQL (with SQLite local fallback), and a multi-page Streamlit Owner Dashboard.
 
-> **MVP mode:** conversations and replies remain manual on WhatsApp. This application receives and stores webhook events, analyses incoming text (`Hot` / `Warm` / `Cold`, intent, sentiment, keywords), and surfaces lead cards, chat history, editable remarks, and follow-ups on the web dashboard. It sends **no automatic replies**.
+> **Manual Chat Mode Enforced:** `MANUAL_CHAT_ONLY=true`, `OBSERVE_ONLY_MODE=true`, and `AUTO_SEND_ENABLED=false` are enabled by default. All WhatsApp conversations stay 100% manual — the backend captures incoming/echo messages, classifies leads (`Hot` / `Warm` / `Cold`), stores every record permanently in the database, and appends rows to Excel Online without sending automated WhatsApp replies.
 
 ## Architecture
 
 ```mermaid
-flowchart TD
- A[Customer sends WhatsApp message] --> B[Meta WhatsApp Cloud API]
- B --> C[HTTPS FastAPI Webhook: /webhooks/whatsapp]
- C --> D[X-Hub-Signature-256 Verification & Deduplication]
- D --> E[(Database: leads, messages, remarks)]
- E --> F[Text Analysis: Hot / Warm / Cold, Intent, Sentiment, Keywords]
- F --> G[JWT-Protected REST API + Built-in Web Dashboard /]
- G --> H[Lead Cards, Chat History, AI Insights, Editable Remarks & Follow-ups]
+flowchart LR
+    WA[WhatsApp Business] --> YC[YCloud Webhook /webhooks/ycloud]
+    YC --> API[FastAPI Backend: signature verify + enqueue]
+    API --> DB[(PostgreSQL / SQLite: events, messages, leads, jobs)]
+    DB --> W[Background Worker: message_worker.py]
+    W --> SCORE[Lead Scoring: Hot / Warm / Cold]
+    W --> XLS[Excel Online Sync: WA-SmartLead-Messages.xlsx / WhatsAppMessages]
+    DB --> UI[Streamlit Dashboard: /5_WhatsApp_Inbox + Leads + Reports]
 ```
 
-## What's Included
+## Key Components
 
-- **WhatsApp Business App Coexistence Support (`POST /webhooks/whatsapp`)**:
-  - Live incoming customer messages (`messages`) with AI intent/sentiment/Hot-Warm-Cold scoring.
-  - **Business-App Message Echoes (`smb_message_echoes`)** so manual replies typed inside the WhatsApp Business mobile app appear on the timeline automatically.
-  - **Optional Historical Chat & Contact Synchronisation (`history`, `smb_app_state_sync`)** with message direction detection, group chat filtering, and chronological timeline sorting.
-  - **Duplicate-Event Protection & Conversation Grouping**: Event-level (`webhook_events`) + message-ID deduplication and normalized phone matching (`+91...` / `91...`).
-  - **Setup Note**: Connecting an existing WhatsApp Business App number requires **Meta Embedded Signup through an eligible Meta Solution Partner or Tech Provider** (history sharing is optional depending on provider & onboarding choice).
-- **Integrated Web Dashboard (`/`)**: Login gate, KPI summary cards, Hot/Warm/Cold donut & pipeline stage charts, filterable **Lead Cards**, **Day-Grouped Chronological Conversation Timeline**, **AI Insights**, **Editable Remarks** (create/edit/delete), **Follow-Up Queue**, and **WhatsApp Coexistence Status + Simulator + `.txt` Fallback Importer**.
-- **JWT Authentication (`/api/auth/login`)**: Protects all `/api/*` endpoints.
-- **Meta Webhook Verification & Security**: `GET /webhooks/whatsapp` verification handshake + `POST /webhooks/whatsapp` with HMAC `X-Hub-Signature-256` validation and message deduplication.
-- **Database Support**: Zero-config SQLite locally (`smartlead.db`) and PostgreSQL via `DATABASE_URL` with automatic schema migration.
-- **Automated Test Suite (`pytest`)**: Covers auth, Meta webhook verification, HMAC signatures, deduplication, editable remarks, follow-ups, and chat export import.
+| Component | Path | Purpose |
+|---|---|---|
+| Configuration | [`backend/app/config.py`](backend/app/config.py) | Microsoft Excel Online (`MS_*`), YCloud, Supabase/SQLite, and observe-only settings |
+| Excel Online Service | [`backend/app/services/excel_online.py`](backend/app/services/excel_online.py) | MSAL OAuth2 (`Files.ReadWrite`), workbook/table provisioning, Microsoft Graph row append |
+| Excel API Routes | [`backend/app/api/excel.py`](backend/app/api/excel.py) | `/integrations/excel/{status,configure,auth-url,callback,provision-workbook,sync-pending}` |
+| YCloud Webhook | [`backend/app/api/webhooks.py`](backend/app/api/webhooks.py) | `POST /webhooks/ycloud` (plus `/webhooks/whatsapp`), HMAC verification & durable queueing |
+| Background Worker | [`backend/app/workers/message_worker.py`](backend/app/workers/message_worker.py) | Deduplicated `sync_excel` job processor with retry tracking |
+| Inbox & Chats API | [`backend/app/api/chats.py`](backend/app/api/chats.py) | `GET /chats/messages/inbox` (phone search, date & lead score filters, sync status) |
+| WhatsApp Inbox UI | [`dashboard/pages/5_WhatsApp_Inbox.py`](dashboard/pages/5_WhatsApp_Inbox.py) | Latest WhatsApp messages, lead scores, filters, Excel Sync status & OAuth setup |
+| Database Migration | [`database/migrations/006_excel_sync.sql`](database/migrations/006_excel_sync.sql) | Adds `excel_sync_status`, `excel_sync_attempts`, `excel_last_error`, `excel_synced_at`, `excel_row_index` |
+
+## Excel Online Spreadsheet Structure
+
+Workbook: **`WA-SmartLead-Messages.xlsx`** (OneDrive for Business / SharePoint)  
+Formatted Excel Table: **`WhatsAppMessages`**
+
+Columns (appended via `POST https://graph.microsoft.com/v1.0/me/drive/root:/WA-SmartLead-Messages.xlsx:/workbook/tables/WhatsAppMessages/rows/add`):
+
+1. `Message ID`
+2. `Customer Name`
+3. `Phone Number`
+4. `Message`
+5. `Message Type`
+6. `Direction` (`inbound` / `outbound`)
+7. `Received At`
+8. `Lead Score` (`Hot` / `Warm` / `Cold`)
+9. `Excel Sync Status` (`Synced` / `Pending` / `Failed`)
+
+> **Microsoft Account Requirement:** Microsoft Graph's Excel Workbook REST APIs support **Microsoft 365 Work/School accounts (OneDrive for Business / SharePoint)** and do **not** support personal Outlook/Hotmail/OneDrive accounts. Keep `MS_CLIENT_SECRET` and `MS_REFRESH_TOKEN` exclusively on the backend.
 
 ## Run Locally (Windows PowerShell)
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
 Copy-Item .env.example .env
-# Edit .env with your DASHBOARD_USERNAME, DASHBOARD_PASSWORD, JWT_SECRET, WHATSAPP_VERIFY_TOKEN
 
-# Optional: seed 5 sample leads to preview the dashboard immediately
-python scripts/seed_sample.py
-
-uvicorn backend.app:app --reload
+# Keep these safety settings intact:
+# MANUAL_CHAT_ONLY=true
+# OBSERVE_ONLY_MODE=true
+# AUTO_SEND_ENABLED=false
 ```
 
-Open:
-- **Web Dashboard:** `http://127.0.0.1:8000/`
-- **Swagger / OpenAPI Docs:** `http://127.0.0.1:8000/docs`
-- **Health Check:** `http://127.0.0.1:8000/health`
+Run the three processes in separate terminals:
 
-## API Endpoints
+```powershell
+# Terminal 1 — FastAPI Backend
+cd backend
+..\.venv\Scripts\python.exe run_api.py
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/` | Web Dashboard UI |
-| GET | `/health` | Service, DB & Meta webhook readiness check |
-| POST | `/api/auth/login` | Owner JWT login |
-| GET | `/webhooks/whatsapp` | Meta verification handshake |
-| POST | `/webhooks/whatsapp` | Receive Meta message events (`X-Hub-Signature-256`) |
-| GET | `/api/leads` | List/filter leads (`category`, `stage`, `follow_up_status`, `search`) |
-| GET | `/api/leads/{id}` | Lead details, conversation history, AI insights & remarks |
-| PATCH | `/api/leads/{id}` | Update stage, category, assigned owner, follow-up date & status |
-| POST | `/api/leads/{id}/remarks` | Add a remark |
-| PATCH | `/api/leads/{id}/remarks/{remark_id}` | Edit an existing remark |
-| DELETE | `/api/leads/{id}/remarks/{remark_id}` | Delete a remark |
-| POST | `/api/messages/capture` | Log manual outbound reply or test inbound message |
-| POST | `/api/messages/import-export` | Import older WhatsApp `.txt` chat exports |
-| GET | `/api/coexistence/status` | Coexistence Embedded Signup readiness, telemetry & webhook log |
-| POST | `/api/coexistence/simulate` | Simulate Meta Coexistence events (inbound, echo, history, contacts) |
-| GET | `/api/dashboard/summary` | KPI, category, stage, sentiment & keyword metrics |
+# Terminal 2 — Background Worker (processes webhook + sync_excel retry jobs)
+cd backend
+..\.venv\Scripts\python.exe -m app.workers.message_worker
+
+# Terminal 3 — Streamlit Dashboard (includes WhatsApp Inbox)
+cd dashboard
+..\.venv\Scripts\python.exe -m streamlit run app.py --server.port 8501
+```
+
+## Database Migrations
+
+Apply all migrations in `database/migrations/` in order (`001` through `006_excel_sync.sql`) when using Supabase PostgreSQL. When running in local demo mode (`LOCAL_DEMO_MODE=true`), SQLite initializes and migrates schema automatically on startup.
 
 ## Run Tests
 
 ```powershell
-pytest -v
+.\.venv\Scripts\python.exe -m compileall -q backend dashboard scripts tests
+.\.venv\Scripts\python.exe -m pytest -v
 ```

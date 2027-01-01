@@ -1,0 +1,142 @@
+{
+  "name": "O-Mission Crafting — WhatsApp Follow-Up Sequence",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {"interval": [{"field": "hours", "hoursInterval": 2}]}
+      },
+      "id": "fu-schedule",
+      "name": "Schedule Trigger (Every 2h)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT l.id AS lead_id, c.id AS contact_id, c.phone, c.name, l.score, l.stage, l.product_interest, l.followup_plan, l.next_followup_at, c.last_inbound_at, (NOW() - COALESCE(c.last_inbound_at, l.created_at) <= INTERVAL '24 hours') AS in_window FROM leads l JOIN contacts c ON c.id = l.contact_id WHERE c.opted_out = FALSE AND l.stage NOT IN ('Converted', 'Lost') AND l.followup_status IN ('pending', 'scheduled') AND l.next_followup_at <= NOW() AND (l.score = 'Hot' OR l.score = 'Warm' OR (l.score = 'Cold' AND c.opted_in_marketing = TRUE)) ORDER BY CASE l.score WHEN 'Hot' THEN 1 WHEN 'Warm' THEN 2 ELSE 3 END, l.next_followup_at ASC LIMIT 20;"
+      },
+      "id": "fu-query-due",
+      "name": "Query Due Leads (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {"name": "x-goog-api-key", "value": "={{ $env.GEMINI_API_KEY }}"},
+            {"name": "Content-Type", "value": "application/json"}
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"contents\": [{\n    \"parts\": [{\n      \"text\": \"Write ONE polite, short WhatsApp follow-up message from O-Mission Crafting (no invented prices or dates) for lead \" + ($json.name || $json.phone) + \" interested in \" + ($json.product_interest || 'handcrafted gifts') + \". Lead tier: \" + $json.score + \". Return plain text only.\"\n    }]\n  }],\n  \"generationConfig\": { \"temperature\": 0.3 }\n}",
+        "options": {}
+      },
+      "id": "fu-gemini-msg",
+      "name": "Generate Follow-Up Text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {"value1": "={{ $('Query Due Leads (Postgres)').item.json.in_window }}", "value2": true}
+          ]
+        }
+      },
+      "id": "fu-if-window",
+      "name": "Inside 24h Window?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.ycloud.com/v2/whatsapp/messages/sendDirectly",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {"name": "X-API-Key", "value": "={{ $env.YCLOUD_API_KEY }}"},
+            {"name": "Content-Type", "value": "application/json"}
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\": \"{{ $env.WA_BUSINESS_NUMBER }}\",\n  \"to\": \"{{ $('Query Due Leads (Postgres)').item.json.phone }}\",\n  \"type\": \"text\",\n  \"externalId\": \"followup:{{ $('Query Due Leads (Postgres)').item.json.lead_id }}\",\n  \"text\": {\n    \"body\": \"{{ $json.candidates[0].content.parts[0].text.replace(/\"/g, '\\\\\"') }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "fu-send-text",
+      "name": "Send Free-Form WhatsApp (24h)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1160, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.ycloud.com/v2/whatsapp/messages/sendDirectly",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {"name": "X-API-Key", "value": "={{ $env.YCLOUD_API_KEY }}"},
+            {"name": "Content-Type", "value": "application/json"}
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\": \"{{ $env.WA_BUSINESS_NUMBER }}\",\n  \"to\": \"{{ $('Query Due Leads (Postgres)').item.json.phone }}\",\n  \"type\": \"template\",\n  \"externalId\": \"followup_tpl:{{ $('Query Due Leads (Postgres)').item.json.lead_id }}\",\n  \"template\": {\n    \"name\": \"omission_followup_v1\",\n    \"language\": {\"code\": \"en\"},\n    \"components\": [{\n      \"type\": \"body\",\n      \"parameters\": [{\"type\": \"text\", \"text\": \"{{ $('Query Due Leads (Postgres)').item.json.name || 'there' }}\"}]\n    }]\n  }\n}",
+        "options": {}
+      },
+      "id": "fu-send-template",
+      "name": "Send Approved Template (>24h)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1160, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE leads SET followup_status = 'completed', next_followup_at = NOW() + INTERVAL '3 days', updated_at = NOW() WHERE id = '{{ $('Query Due Leads (Postgres)').item.json.lead_id }}';"
+      },
+      "id": "fu-mark-done",
+      "name": "Update Follow-Up Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1420, 300]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger (Every 2h)": {
+      "main": [[{"node": "Query Due Leads (Postgres)", "type": "main", "index": 0}]]
+    },
+    "Query Due Leads (Postgres)": {
+      "main": [[{"node": "Generate Follow-Up Text", "type": "main", "index": 0}]]
+    },
+    "Generate Follow-Up Text": {
+      "main": [[{"node": "Inside 24h Window?", "type": "main", "index": 0}]]
+    },
+    "Inside 24h Window?": {
+      "main": [
+        [{"node": "Send Free-Form WhatsApp (24h)", "type": "main", "index": 0}],
+        [{"node": "Send Approved Template (>24h)", "type": "main", "index": 0}]
+      ]
+    },
+    "Send Free-Form WhatsApp (24h)": {
+      "main": [[{"node": "Update Follow-Up Status", "type": "main", "index": 0}]]
+    },
+    "Send Approved Template (>24h)": {
+      "main": [[{"node": "Update Follow-Up Status", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}

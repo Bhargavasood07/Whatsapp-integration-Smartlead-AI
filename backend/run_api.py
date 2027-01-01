@@ -1,0 +1,13 @@
+"""Cross-platform FastAPI launcher (ensures SelectorEventLoop on Windows for async psycopg)."""
+
+import asyncio
+import sys
+
+import uvicorn
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    config = uvicorn.Config("app.main:app", host="127.0.0.1", port=8000, loop="asyncio")
+    server = uvicorn.Server(config)
+    asyncio.run(server.serve())

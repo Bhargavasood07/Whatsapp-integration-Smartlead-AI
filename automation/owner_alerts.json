@@ -1,0 +1,60 @@
+{
+  "name": "WA-SmartLead - Owner Alerts",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "owner-alert",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "node-webhook-alert",
+      "name": "Webhook Owner Alert",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "owner-alert"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.headers['x-n8n-secret']}}",
+              "value2": "={{$env.N8N_WEBHOOK_SECRET}}"
+            }
+          ]
+        }
+      },
+      "id": "node-if-secret",
+      "name": "Verify Secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{$env.ALERT_FROM_EMAIL}}",
+        "toEmail": "={{$env.OWNER_EMAIL}}",
+        "subject": "=WA-SmartLead Alert: {{$json.body.reason}} ({{$json.body.score}})",
+        "text": "=Reason: {{$json.body.reason}}\nLead score: {{$json.body.score}}\nIntent: {{$json.body.intent}}\nContact: {{$json.body.contact_name}}\nDraft ID: {{$json.body.draft_id}}\nPreview: {{$json.body.message_preview}}"
+      },
+      "id": "node-send-alert",
+      "name": "Send Email Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [700, 220],
+      "notes": "Configure SMTP credentials in n8n UI after import."
+    }
+  ],
+  "connections": {
+    "Webhook Owner Alert": {
+      "main": [[{"node": "Verify Secret", "type": "main", "index": 0}]]
+    },
+    "Verify Secret": {
+      "main": [[{"node": "Send Email Alert", "type": "main", "index": 0}], []]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}

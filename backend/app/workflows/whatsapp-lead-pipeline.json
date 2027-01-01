@@ -1,0 +1,926 @@
+{
+  "format": "freemodel-workflow",
+  "version": 1,
+  "name": "WhatsApp lead pipeline",
+  "graph": {
+    "nodes": [
+      {
+        "h": 158,
+        "w": 340,
+        "x": 60,
+        "y": 60,
+        "ai": {},
+        "el": "",
+        "id": "sec_receive",
+        "kind": "group",
+        "name": "",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "text": "Receive",
+        "color": "blue",
+        "values": {}
+      },
+      {
+        "h": 158,
+        "w": 1824,
+        "x": 60,
+        "y": 274,
+        "ai": {},
+        "el": "",
+        "id": "sec_score",
+        "kind": "group",
+        "name": "",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "text": "Score",
+        "color": "green",
+        "values": {}
+      },
+      {
+        "h": 351,
+        "w": 1824,
+        "x": 60,
+        "y": 488,
+        "ai": {},
+        "el": "",
+        "id": "sec_decide",
+        "kind": "group",
+        "name": "",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "text": "Decide",
+        "color": "amber",
+        "values": {}
+      },
+      {
+        "h": 158,
+        "w": 608,
+        "x": 60,
+        "y": 895,
+        "ai": {},
+        "el": "",
+        "id": "sec_reply",
+        "kind": "group",
+        "name": "",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "text": "Reply",
+        "color": "grey",
+        "values": {}
+      },
+      {
+        "h": 158,
+        "w": 1824,
+        "x": 60,
+        "y": 1109,
+        "ai": {},
+        "el": "",
+        "id": "sec_follow_up",
+        "kind": "group",
+        "name": "",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "text": "Follow up",
+        "color": "rose",
+        "values": {}
+      },
+      {
+        "x": 80,
+        "y": 146,
+        "ai": {},
+        "el": "wa_msg",
+        "id": "n1",
+        "kind": "el",
+        "name": "Customer writes on WhatsApp",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "accept": "Text and media"
+        }
+      },
+      {
+        "x": 400,
+        "y": 146,
+        "ai": {},
+        "el": "ask",
+        "id": "n2",
+        "kind": "el",
+        "name": "Score the lead and draft the reply",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "model": {
+            "key": "",
+            "src": "fm",
+            "model": "Auto (best for the task)",
+            "budget": 500000,
+            "provider": "OpenAI"
+          },
+          "style": "Exact and steady",
+          "prompt": "A customer writes on my WhatsApp business number.\nName: {{n1.name}}\nNumber: {{n1.from}}\nMessage: {{n1.text}}\n\nScore this lead:\n- hot: ready to buy, asks price, stock, delivery or a specific product\n- warm: interested, asks questions, not ready to buy yet\n- cold: greeting, spam, or no interest\n\nWrite a short polite reply to the customer in the same language they wrote in, under 60 words, no price or promise I did not give.\n\nAnswer with JSON: temperature (exactly hot, warm or cold), intent (3 to 5 words), reason (one short sentence), reply (the reply text).",
+          "answer_as": "Fields (JSON)"
+        }
+      },
+      {
+        "x": 1040,
+        "y": 144,
+        "ai": {},
+        "el": "table",
+        "id": "n3",
+        "kind": "el",
+        "name": "Keep every message",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Add a row",
+          "row": [
+            [
+              "Phone",
+              "{{n1.from}}"
+            ],
+            [
+              "Name",
+              "{{n1.name}}"
+            ],
+            [
+              "Message",
+              "{{n1.text}}"
+            ],
+            [
+              "Score",
+              "{{n2.temperature}}"
+            ],
+            [
+              "Intent",
+              "{{n2.intent}}"
+            ],
+            [
+              "Draft",
+              "{{n2.reply}}"
+            ],
+            [
+              "Date",
+              "{{n16.date}}"
+            ]
+          ],
+          "table": "Messages",
+          "where": [],
+          "at_most": 1000,
+          "only_rows_where": []
+        }
+      },
+      {
+        "x": 1360,
+        "y": 146,
+        "ai": {},
+        "el": "table",
+        "id": "n4",
+        "kind": "el",
+        "name": "Save the lead",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Add or update",
+          "row": [
+            [
+              "Phone",
+              "{{n1.from}}"
+            ],
+            [
+              "Name",
+              "{{n1.name}}"
+            ],
+            [
+              "Last message",
+              "{{n1.text}}"
+            ],
+            [
+              "Score",
+              "{{n2.temperature}}"
+            ],
+            [
+              "Status",
+              "Needs reply"
+            ],
+            [
+              "Draft",
+              "{{n2.reply}}"
+            ],
+            [
+              "Date",
+              "{{n16.date}}"
+            ]
+          ],
+          "table": "Leads",
+          "where": [
+            {
+              "a": "Phone",
+              "b": "{{n1.from}}",
+              "op": "is"
+            }
+          ],
+          "at_most": 1000,
+          "only_rows_where": []
+        }
+      },
+      {
+        "x": 2320,
+        "y": 117,
+        "ai": {},
+        "el": "if",
+        "id": "n5",
+        "kind": "el",
+        "name": "Is this a hot lead?",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "match": "All rules",
+          "rules": [
+            {
+              "a": "{{n2.temperature}}",
+              "b": "hot",
+              "op": "is"
+            }
+          ]
+        }
+      },
+      {
+        "x": 2640,
+        "y": 146,
+        "ai": {},
+        "el": "alert",
+        "id": "n6",
+        "kind": "el",
+        "name": "Tell me at once about the hot lead",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "level": "Urgent",
+          "title": "Hot lead: {{n1.name}}",
+          "message": "{{n1.text}}\n\nWhy: {{n2.reason}}\nWhatsApp: {{n1.from}}",
+          "send_to": "My alert rules decide"
+        }
+      },
+      {
+        "x": 2960,
+        "y": 106,
+        "ai": {},
+        "el": "approval",
+        "id": "n7",
+        "kind": "el",
+        "name": "Ask me before sending the reply",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "ask_on": "In the app",
+          "question": "Send this reply to {{n1.name}} ({{n1.from}})?\n\nThey wrote: {{n1.text}}\n\nMy reply: {{n2.reply}}",
+          "give_up_after": 24
+        }
+      },
+      {
+        "x": 3280,
+        "y": 80,
+        "ai": {},
+        "el": "wa_send",
+        "id": "n8",
+        "kind": "el",
+        "name": "Send the reply on WhatsApp",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 2,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "to": "{{n1.from}}",
+          "kind": "Free text (within 24 hours of their message)",
+          "fill_in": [],
+          "message": "{{n2.reply}}",
+          "template_language": "en"
+        }
+      },
+      {
+        "x": 3600,
+        "y": 80,
+        "ai": {},
+        "el": "table",
+        "id": "n9",
+        "kind": "el",
+        "name": "Mark the lead as replied",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Update rows",
+          "row": [
+            [
+              "Status",
+              "Replied"
+            ]
+          ],
+          "table": "Leads",
+          "where": [
+            {
+              "a": "Phone",
+              "b": "{{n1.from}}",
+              "op": "is"
+            }
+          ],
+          "at_most": 1000,
+          "only_rows_where": []
+        }
+      },
+      {
+        "x": 80,
+        "y": 344,
+        "ai": {},
+        "el": "schedule",
+        "id": "n10",
+        "kind": "el",
+        "name": "Every morning at 10:00",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "when": {
+            "at": "10:00",
+            "dom": 1,
+            "cron": "",
+            "days": [
+              0,
+              1,
+              2,
+              3,
+              4
+            ],
+            "kind": "daily",
+            "every": 15
+          }
+        }
+      },
+      {
+        "x": 400,
+        "y": 344,
+        "ai": {},
+        "el": "datetime",
+        "id": "n11",
+        "kind": "el",
+        "name": "Yesterday's date",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Subtract time",
+          "unit": "days",
+          "amount": 1,
+          "format": "D MMM YYYY, HH:mm",
+          "time_zone": "Zone of this workspace"
+        }
+      },
+      {
+        "x": 720,
+        "y": 344,
+        "ai": {},
+        "el": "table",
+        "id": "n12",
+        "kind": "el",
+        "name": "Find leads still waiting for an answer",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Find rows",
+          "row": [],
+          "table": "Leads",
+          "where": [],
+          "at_most": 1000,
+          "only_rows_where": [
+            {
+              "a": "Status",
+              "b": "Needs reply",
+              "op": "is"
+            },
+            {
+              "a": "Date",
+              "b": "{{n11.date}}",
+              "op": "is at most"
+            }
+          ]
+        }
+      },
+      {
+        "x": 1360,
+        "y": 344,
+        "ai": {},
+        "el": "aggregate",
+        "id": "n14",
+        "kind": "el",
+        "name": "One list of all waiting leads",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "collect": "Whole items",
+          "put_the_list_in": "items"
+        }
+      },
+      {
+        "x": 1680,
+        "y": 344,
+        "ai": {},
+        "el": "alert",
+        "id": "n15",
+        "kind": "el",
+        "name": "Send me the follow-up list",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "level": "Needs attention",
+          "title": "Still waiting for an answer: {{n14.count}}",
+          "message": "{{n14.items}}",
+          "send_to": "My alert rules decide"
+        }
+      },
+      {
+        "x": 720,
+        "y": 146,
+        "ai": {},
+        "el": "datetime",
+        "id": "n16",
+        "kind": "el",
+        "name": "Today's date",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Now",
+          "unit": "days",
+          "amount": 1,
+          "format": "D MMM YYYY, HH:mm",
+          "time_zone": "Zone of this workspace"
+        }
+      },
+      {
+        "x": 3280,
+        "y": 212,
+        "ai": {},
+        "el": "table",
+        "id": "n17",
+        "kind": "el",
+        "name": "Mark the lead as not replied",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Update rows",
+          "row": [
+            [
+              "Status",
+              "Not replied"
+            ]
+          ],
+          "table": "Leads",
+          "where": [
+            {
+              "a": "Phone",
+              "b": "{{n1.from}}",
+              "op": "is"
+            }
+          ],
+          "at_most": 1000,
+          "only_rows_where": []
+        }
+      },
+      {
+        "x": 1680,
+        "y": 146,
+        "ai": {},
+        "el": "code_js",
+        "id": "n18",
+        "kind": "el",
+        "name": "Prepare the lead for my website",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "run": "Once for each item",
+          "code": "const clean = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();\nconst temp = clean(steps.n2.temperature).toLowerCase();\nconst score = temp === 'hot' ? 'Hot' : temp === 'warm' ? 'Warm' : 'Cold';\nreturn {\n  phone: clean(steps.n1.from) || 'unknown',\n  name: clean(steps.n1.name) || 'WhatsApp customer',\n  message: (clean(steps.n1.text) || '-').slice(0, 4000),\n  score: score,\n  intent: clean(steps.n2.intent).toLowerCase() || 'other',\n  summary: (clean(steps.n2.reason) || '-').slice(0, 500)\n};"
+        }
+      },
+      {
+        "x": 2000,
+        "y": 146,
+        "ai": {},
+        "el": "db",
+        "id": "n19",
+        "kind": "el",
+        "name": "Save the lead on my website",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 2,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Run a query",
+          "row": [],
+          "query": "WITH c AS (\n  INSERT INTO contacts (phone, name, last_inbound_at)\n  VALUES (, NULLIF(, ''), NOW())\n  ON CONFLICT (phone) DO UPDATE SET\n    name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),\n    last_inbound_at = NOW(),\n    updated_at = NOW()\n  RETURNING id\n), m AS (\n  INSERT INTO messages (contact_id, direction, source, body, raw_type, sent_at)\n  SELECT id, 'inbound', 'live', , 'text', NOW() FROM c\n  RETURNING id, contact_id\n), l AS (\n  INSERT INTO leads (\n    contact_id, source, score, latest_intent, insight_summary,\n    notes, message_count, inbound_count, last_interaction_at, followup_plan\n  )\n  SELECT\n    c.id, 'freemodel', , , , , 1, 1, NOW(),\n    CASE WHEN  = 'Hot' THEN 'Priority Follow-up'\n         WHEN  = 'Warm' THEN 'Regular Follow-up'\n         ELSE 'Long-Term Nurturing' END\n  FROM c\n  ON CONFLICT (contact_id) DO UPDATE SET\n    score = CASE\n      WHEN EXCLUDED.score = 'Hot' THEN 'Hot'\n      WHEN leads.score = 'Hot' THEN 'Hot'\n      WHEN EXCLUDED.score = 'Warm' THEN 'Warm'\n      ELSE leads.score END,\n    latest_intent = EXCLUDED.latest_intent,\n    insight_summary = EXCLUDED.insight_summary,\n    message_count = leads.message_count + 1,\n    inbound_count = leads.inbound_count + 1,\n    last_interaction_at = NOW(),\n    updated_at = NOW()\n  RETURNING contact_id\n)\nSELECT m.contact_id, m.id AS message_id FROM m;",
+          "where": [],
+          "values": "{{n18.phone}}\n{{n18.name}}\n{{n18.message}}\n{{n18.score}}\n{{n18.intent}}\n{{n18.summary}}",
+          "at_most": 500
+        }
+      },
+      {
+        "x": 3920,
+        "y": 80,
+        "ai": {},
+        "el": "code_js",
+        "id": "n20",
+        "kind": "el",
+        "name": "Prepare the sent reply for my website",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "run": "Once for each item",
+          "code": "const clean = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();\nreturn {\n  message_id: clean(steps.n19.message_id || steps.n3.id),\n  contact_id: clean(steps.n19.contact_id || steps.n19.id),\n  reply: clean(steps.n2.reply),\n  intent: clean(steps.n2.intent),\n  wamid: clean(steps.n8.message_id)\n};"
+        }
+      },
+      {
+        "x": 4240,
+        "y": 80,
+        "ai": {},
+        "el": "db",
+        "id": "n21",
+        "kind": "el",
+        "name": "Save the sent reply on my website",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 2,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Run a query",
+          "row": [],
+          "query": "WITH d AS (\n  INSERT INTO drafts (message_id, contact_id, text, intent, confidence, needs_human, action, status, approved_at, sent_at, provider_wamid)\n  VALUES ($1, $2, $3, $4, 0.8, TRUE, 'draft', 'sent', NOW(), NOW(), NULLIF($5, 'none'))\n  ON CONFLICT (message_id) WHERE message_id IS NOT NULL DO NOTHING\n  RETURNING id\n), m AS (\n  INSERT INTO messages (wamid, contact_id, direction, source, body, raw_type, delivery_status, sent_at)\n  VALUES (NULLIF($5, 'none'), $2, 'outbound', 'live', $3, 'text', 'sent', NOW())\n  ON CONFLICT (wamid) DO NOTHING\n  RETURNING id\n)\nUPDATE leads\nSET message_count = message_count + 1,\n    outbound_count = outbound_count + 1,\n    last_interaction_at = NOW(),\n    updated_at = NOW()\nWHERE contact_id = $2 AND EXISTS (SELECT 1 FROM m)\nRETURNING id;",
+          "where": [],
+          "values": "{{n20.message_id}}\n{{n20.contact_id}}\n{{n20.reply}}\n{{n20.intent}}\n{{n20.wamid}}",
+          "at_most": 500
+        }
+      },
+      {
+        "x": 3600,
+        "y": 212,
+        "ai": {},
+        "el": "code_js",
+        "id": "n22",
+        "kind": "el",
+        "name": "Prepare the skipped reply for my website",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "run": "Once for each item",
+          "code": "const clean = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();\nreturn {\n  message_id: clean(steps.n19.message_id || steps.n3.id),\n  contact_id: clean(steps.n19.contact_id || steps.n19.id),\n  reply: clean(steps.n2.reply),\n  intent: clean(steps.n2.intent)\n};"
+        }
+      },
+      {
+        "x": 3920,
+        "y": 212,
+        "ai": {},
+        "el": "db",
+        "id": "n23",
+        "kind": "el",
+        "name": "Save the skipped reply on my website",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 2,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "do": "Run a query",
+          "row": [],
+          "query": "INSERT INTO drafts (message_id, contact_id, text, intent, confidence, needs_human, action, status)\nVALUES ($1, $2, $3, $4, 0.8, TRUE, 'draft', 'rejected')\nON CONFLICT (message_id) WHERE message_id IS NOT NULL DO NOTHING\nRETURNING id;",
+          "where": [],
+          "values": "{{n22.message_id}}\n{{n22.contact_id}}\n{{n22.reply}}\n{{n22.intent}}",
+          "at_most": 500
+        }
+      },
+      {
+        "x": 1040,
+        "y": 344,
+        "ai": {},
+        "el": "code_js",
+        "id": "n24",
+        "kind": "el",
+        "name": "One row per waiting lead",
+        "opts": {
+          "rate": 0,
+          "always": false,
+          "onError": "stop",
+          "retries": 0,
+          "timeout": 60,
+          "retryWait": 5
+        },
+        "values": {
+          "run": "Once for all items",
+          "code": "const seen = new Set();\nconst out = [];\nfor (const row of items || []) {\n  const phone = String(row['Phone'] == null ? '' : row['Phone']).trim();\n  if (!phone) continue;\n  if (seen.has(phone)) continue;\n  seen.add(phone);\n  out.push({ Phone: phone, Name: row['Name'] || '', 'Last message': row['Last message'] || '' });\n}\nreturn out;"
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "e_n5_o0_n6_i0",
+        "to": "n6",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n5"
+      },
+      {
+        "id": "e_n5_o1_n7_i0",
+        "to": "n7",
+        "out": "o1",
+        "tin": "i0",
+        "from": "n5"
+      },
+      {
+        "id": "e_n6_o0_n7_i0",
+        "to": "n7",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n6"
+      },
+      {
+        "id": "e_n7_o0_n8_i0",
+        "to": "n8",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n7"
+      },
+      {
+        "id": "e_n8_o0_n9_i0",
+        "to": "n9",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n8"
+      },
+      {
+        "id": "e_n1_o0_n2_i0",
+        "to": "n2",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n1"
+      },
+      {
+        "id": "e_n3_o0_n4_i0",
+        "to": "n4",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n3"
+      },
+      {
+        "id": "e_n10_o0_n11_i0",
+        "to": "n11",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n10"
+      },
+      {
+        "id": "e_n11_o0_n12_i0",
+        "to": "n12",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n11"
+      },
+      {
+        "id": "e_n14_o0_n15_i0",
+        "to": "n15",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n14"
+      },
+      {
+        "id": "e_n7_o1_n17_i0",
+        "to": "n17",
+        "out": "o1",
+        "tin": "i0",
+        "from": "n7"
+      },
+      {
+        "id": "e_n2_o0_n16_i0",
+        "to": "n16",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n2"
+      },
+      {
+        "id": "e_n16_o0_n3_i0",
+        "to": "n3",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n16"
+      },
+      {
+        "id": "e_n4_o0_n18_i0",
+        "to": "n18",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n4"
+      },
+      {
+        "id": "e_n18_o0_n19_i0",
+        "to": "n19",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n18"
+      },
+      {
+        "id": "e_n19_o0_n5_i0",
+        "to": "n5",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n19"
+      },
+      {
+        "id": "e_n9_o0_n20_i0",
+        "to": "n20",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n9"
+      },
+      {
+        "id": "e_n20_o0_n21_i0",
+        "to": "n21",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n20"
+      },
+      {
+        "id": "e_n17_o0_n22_i0",
+        "to": "n22",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n17"
+      },
+      {
+        "id": "e_n22_o0_n23_i0",
+        "to": "n23",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n22"
+      },
+      {
+        "id": "e_n12_o0_n24_i0",
+        "to": "n24",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n12"
+      },
+      {
+        "id": "e_n24_o0_n14_i0",
+        "to": "n14",
+        "out": "o0",
+        "tin": "i0",
+        "from": "n24"
+      }
+    ]
+  }
+}

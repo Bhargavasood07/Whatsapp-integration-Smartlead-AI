@@ -1,0 +1,222 @@
+{
+  "name": "O-Mission Crafting — WhatsApp Intake & Message Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whatsapp-intake",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "wa-webhook-in",
+      "name": "YCloud WhatsApp Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 300],
+      "webhookId": "omission-whatsapp-intake",
+      "notes": "Receives whatsapp.inbound_message.received and whatsapp.smb.message.echoes from YCloud."
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst eventType = body.type || 'whatsapp.inbound_message.received';\nconst msg = body.whatsappInboundMessage || body.data || body;\nconst phone = String(msg.from || msg.phone || '');\nconst name = (msg.customerProfile && msg.customerProfile.name) || msg.name || phone;\nconst text = (msg.text && msg.text.body) ? String(msg.text.body) : String(msg.body || '');\nconst lower = text.trim().toLowerCase();\nconst optedOut = /^(stop|stop all|stop messages|unsubscribe|opt\\s*out)[.!]*$/i.test(lower);\nconst isEcho = eventType === 'whatsapp.smb.message.echoes';\n\nreturn [{\n  json: {\n    event_id: body.id || ('evt_' + Date.now()),\n    event_type: eventType,\n    phone,\n    name,\n    text,\n    opted_out: optedOut,\n    is_echo: isEcho,\n    received_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "wa-parse-event",
+      "name": "Normalize WhatsApp Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.opted_out || $json.is_echo }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wa-if-skip",
+      "name": "Opt-Out or Owner Echo?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [620, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO contacts (phone, name, opted_out, last_inbound_at) VALUES ('{{ $json.phone }}', '{{ $json.name }}', {{ $json.opted_out }}, NOW()) ON CONFLICT (phone) DO UPDATE SET opted_out = contacts.opted_out OR EXCLUDED.opted_out, bot_paused_until = CASE WHEN {{ $json.is_echo }} THEN NOW() + INTERVAL '12 hours' ELSE contacts.bot_paused_until END;"
+      },
+      "id": "wa-pg-skip-update",
+      "name": "Record Opt-Out or 12h Pause",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [860, 140],
+      "notes": "Attach Supabase Postgres credential."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"contents\": [{\n    \"parts\": [{\n      \"text\": \"You are the WhatsApp sales & lead qualification assistant for O-Mission Crafting. Analyze this WhatsApp message and return ONLY JSON with keys: intent (faq/hours/shipping/catalog/pricing/custom_order/payment/complaint/human_request/other), sentiment (positive/neutral/negative/urgent), keywords (array of 3 strings), score (Hot/Warm/Cold), needs_human (boolean), product_interest (string), reply_message (concise helpful WhatsApp reply without inventing prices or dates). Message from \" + $json.name + \" (\" + $json.phone + \"): \" + $json.text\n    }]\n  }],\n  \"generationConfig\": { \"temperature\": 0.2, \"responseMimeType\": \"application/json\" }\n}",
+        "options": {}
+      },
+      "id": "wa-gemini-analyze",
+      "name": "Gemini 3.1 Flash-Lite Analyze",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst rawText = input.candidates?.[0]?.content?.parts?.[0]?.text || '{}';\nconst parsed = JSON.parse(rawText.replace(/```json|```/g, '').trim());\nconst norm = $('Normalize WhatsApp Payload').item.json;\nconst ownerOnly = ['complaint', 'payment', 'human_request', 'refund', 'abuse'].includes(parsed.intent);\nconst autoSafe = ['faq', 'hours', 'shipping', 'catalog', 'greeting', 'delivery_areas'].includes(parsed.intent) && !parsed.needs_human;\nconst autoEnabled = String($env.AUTO_SEND_ENABLED || 'false').toLowerCase() === 'true';\nconst observeOnly = String($env.OBSERVE_ONLY_MODE || 'false').toLowerCase() === 'true';\nconst canAutoSend = !observeOnly && autoEnabled && autoSafe && !ownerOnly;\n\nreturn [{\n  json: {\n    ...norm,\n    ...parsed,\n    owner_only: ownerOnly,\n    can_auto_send: canAutoSend\n  }\n}];"
+      },
+      "id": "wa-hybrid-rules",
+      "name": "Hybrid Reply Rules & Bifurcation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 420]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_SHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Leads"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $json.received_at }}",
+            "Name": "={{ $json.name }}",
+            "Phone": "={{ $json.phone }}",
+            "Intent": "={{ $json.intent }}",
+            "Sentiment": "={{ $json.sentiment }}",
+            "Score": "={{ $json.score }}",
+            "Product Interest": "={{ $json.product_interest }}",
+            "Message": "={{ $json.text }}",
+            "Draft Reply": "={{ $json.reply_message }}"
+          },
+          "matchingColumns": ["Phone"]
+        },
+        "options": {}
+      },
+      "id": "wa-sheets-log",
+      "name": "Sync Lead to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1340, 420]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $('Hybrid Reply Rules & Bifurcation').item.json.can_auto_send }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wa-if-autosend",
+      "name": "Safe Auto-Send Allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1580, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.ycloud.com/v2/whatsapp/messages/sendDirectly",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.YCLOUD_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\": \"{{ $env.WA_BUSINESS_NUMBER }}\",\n  \"to\": \"{{ $('Hybrid Reply Rules & Bifurcation').item.json.phone }}\",\n  \"type\": \"text\",\n  \"externalId\": \"n8n:{{ $('Hybrid Reply Rules & Bifurcation').item.json.event_id }}\",\n  \"text\": {\n    \"body\": \"{{ $('Hybrid Reply Rules & Bifurcation').item.json.reply_message }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "wa-ycloud-send",
+      "name": "Send WhatsApp Reply (YCloud)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1840, 320]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.OWNER_EMAIL }}",
+        "subject": "=WhatsApp {{ $('Hybrid Reply Rules & Bifurcation').item.json.score }} Lead: {{ $('Hybrid Reply Rules & Bifurcation').item.json.name }}",
+        "text": "=Lead: {{ $('Hybrid Reply Rules & Bifurcation').item.json.name }} ({{ $('Hybrid Reply Rules & Bifurcation').item.json.phone }})\nScore: {{ $('Hybrid Reply Rules & Bifurcation').item.json.score }}\nIntent: {{ $('Hybrid Reply Rules & Bifurcation').item.json.intent }} | Sentiment: {{ $('Hybrid Reply Rules & Bifurcation').item.json.sentiment }}\nCustomer Message: {{ $('Hybrid Reply Rules & Bifurcation').item.json.text }}\nSuggested Draft: {{ $('Hybrid Reply Rules & Bifurcation').item.json.reply_message }}\n\nReview in SmartLead Dashboard before sending."
+      },
+      "id": "wa-alert-owner",
+      "name": "Alert Owner for Approval",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1840, 540]
+    }
+  ],
+  "connections": {
+    "YCloud WhatsApp Webhook": {
+      "main": [[{"node": "Normalize WhatsApp Payload", "type": "main", "index": 0}]]
+    },
+    "Normalize WhatsApp Payload": {
+      "main": [[{"node": "Opt-Out or Owner Echo?", "type": "main", "index": 0}]]
+    },
+    "Opt-Out or Owner Echo?": {
+      "main": [
+        [{"node": "Record Opt-Out or 12h Pause", "type": "main", "index": 0}],
+        [{"node": "Gemini 3.1 Flash-Lite Analyze", "type": "main", "index": 0}]
+      ]
+    },
+    "Gemini 3.1 Flash-Lite Analyze": {
+      "main": [[{"node": "Hybrid Reply Rules & Bifurcation", "type": "main", "index": 0}]]
+    },
+    "Hybrid Reply Rules & Bifurcation": {
+      "main": [[{"node": "Sync Lead to Google Sheets", "type": "main", "index": 0}]]
+    },
+    "Sync Lead to Google Sheets": {
+      "main": [[{"node": "Safe Auto-Send Allowed?", "type": "main", "index": 0}]]
+    },
+    "Safe Auto-Send Allowed?": {
+      "main": [
+        [{"node": "Send WhatsApp Reply (YCloud)", "type": "main", "index": 0}],
+        [{"node": "Alert Owner for Approval", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {"executionOrder": "v1"}
+}
