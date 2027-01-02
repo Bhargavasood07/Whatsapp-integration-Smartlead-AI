@@ -332,6 +332,27 @@ if leads:
 ui_theme.render_daily_verification_panel(api_client, key_prefix="leads")
 
 with st.expander("🔌 Configure 24/7 Google Sheet Auto-Sync Bridge (≤ 30s Two-Way Sync)", expanded=False):
+    import urllib.parse
+
+    active_user_email = str((health or {}).get("workspace_email") or st.session_state.get("owner_email") or "owner@omission.in").strip().lower()
+    active_user_wa = str((health or {}).get("wa_business_number") or "").strip()
+    st.caption(
+        f"Editing spreadsheet settings for active user **`{active_user_email}`** "
+        f"(WhatsApp Number: **`{active_user_wa or 'Not Set'}`**). Switch users or manage numbers anytime on **Users and Sheets**."
+    )
+    if st.button("🆕 Create Brand-New Google Spreadsheet for Active User", key="lm_create_new_sheet_btn"):
+        try:
+            cres = api_client.post(f"/workspaces/{urllib.parse.quote(active_user_email, safe='')}/create-sheet", {})
+            st.cache_data.clear()
+            if cres.get("created_remote"):
+                st.session_state["lead_flash"] = cres.get("message") or "Created a brand-new Google Sheet for this user!"
+                st.rerun()
+            else:
+                st.info(cres.get("message") or "Create a sheet at sheets.new, paste URL below, and Save.")
+                st.link_button("Open Google Sheets (sheets.new)", "https://sheets.new")
+        except Exception as exc:
+            st.error(f"Could not create new Google Sheet: {exc}")
+
     try:
         sh_status = api_client.get("/integrations/sheets/status")
     except Exception:

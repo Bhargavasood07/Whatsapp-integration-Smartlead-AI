@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 import hmac
 import json
@@ -14,6 +15,11 @@ from app.services.openwa import extract_phone_from_openwa
 from app.services.openwa_sync import choose_best_customer_name, resolve_openwa_identity
 from app.services.sheets import fast_inline_ingest_message
 from app.services.whapi import extract_phone_from_whapi
+from app.services.workspaces import (
+    bind_workspace,
+    resolve_workspace_for_webhook,
+    workspace_setting,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +249,14 @@ async def receive_meta_webhook(
                 for ch in str((value.get("metadata") or {}).get("display_phone_number") or "")
                 if ch.isdigit()
             )
+            ws_email = ""
+            if pool.is_open and meta_digits:
+                try:
+                    async with pool.connection() as conn:
+                        ws_row = await resolve_workspace_for_webhook(conn, business_phone=f"+{meta_digits}")
+                        ws_email = str((ws_row or {}).get("email") or "")
+                except Exception:
+                    ws_email = ""
             contacts = {
                 "".join(ch for ch in str(c.get("wa_id") or "") if ch.isdigit()): c.get("profile", {}).get("name")
                 for c in value.get("contacts", [])
@@ -282,6 +296,8 @@ async def receive_meta_webhook(
                             "timestamp": item.get("timestamp"),
                         },
                     }
+                if ws_email:
+                    normalized["workspace_email"] = ws_email
                 await _enqueue_event(normalized["id"], normalized["type"], json.dumps(normalized))
                 queued += 1
 
@@ -507,8 +523,9 @@ def _normalize_openwa_delivery(delivery: dict) -> dict | None:
         if not to_phone:
             return None
         payload_body["to"] = to_phone
-        if settings.wa_business_number:
-            payload_body["from"] = settings.wa_business_number
+        active_biz = str(workspace_setting("wa_business_number", "") or settings.wa_business_number or "")
+        if active_biz:
+            payload_body["from"] = active_biz
         return {
             "id": f"openwa:{msg_id}",
             "type": "whatsapp.smb.message.echoes",
@@ -617,47 +634,67 @@ async def receive_openwa_webhook(
     ):
         return {"status": "ok", "events_queued": 0, "ignored_groups": 1}
 
-    delivery, resolved_name = await _enrich_openwa_delivery(delivery)
-    normalized = _normalize_openwa_delivery(delivery)
-    if not normalized:
-        return {"status": "ok", "events_queued": 0, "ignored_groups": 0}
-
-    if resolved_name and isinstance(normalized.get("whatsappSmbMessageEcho"), dict):
-        normalized["whatsappSmbMessageEcho"]["customerProfile"] = {"name": resolved_name}
-    if normalized.get("source_provider") == "openwa":
-        # Preserve raw JID/lid hint so worker can also re-home any legacy lid contacts
-        raw_d = delivery.get("data") if isinstance(delivery.get("data"), dict) else delivery
-        normalized["openwa_chat_id"] = str(raw_d.get("chatId") or raw_d.get("from") or raw_d.get("to") or "")
-
-    if _single_user_lock_active() and not is_target_lead(normalized):
-        return {"status": "ok", "events_queued": 0, "ignored_groups": 0}
-
-    analysis_ms: float | None = None
-    if pool.is_open and normalized["type"] in ("whatsapp.inbound_message.received", "whatsapp.smb.message.echoes"):
+    session_id = str(delivery.get("sessionId") or data.get("sessionId") or "").strip()
+    ws_row: dict | None = None
+    if pool.is_open:
         try:
-            is_echo = normalized["type"] == "whatsapp.smb.message.echoes"
-            msg_obj = normalized.get("whatsappSmbMessageEcho" if is_echo else "whatsappInboundMessage") or {}
-            msg_phone = str(msg_obj.get("to" if is_echo else "from") or "").strip()
-            msg_text = str((msg_obj.get("text") or {}).get("body") or "")
-            if not msg_text and isinstance(msg_obj.get(str(msg_obj.get("type") or "")), dict):
-                msg_text = str(msg_obj[str(msg_obj["type"])].get("caption") or "")
-            msg_name = str((msg_obj.get("customerProfile") or {}).get("name") or "").strip() or None
-            if msg_phone:
-                async with pool.connection() as conn:
-                    analysis_ms = await fast_inline_ingest_message(
-                        conn,
-                        phone=msg_phone,
-                        name=msg_name,
-                        body=msg_text,
-                        raw_type=str(msg_obj.get("type") or "text"),
-                        direction="outbound" if is_echo else "inbound",
-                        source="echo" if is_echo else "live",
-                        wamid=str(msg_obj.get("id") or normalized["id"]),
-                        sent_at=msg_obj.get("timestamp"),
-                    )
-                    await conn.commit()
-        except Exception as exc:
-            logger.debug("Fast inline analysis skipped cleanly (%s)", type(exc).__name__)
+            async with pool.connection() as conn:
+                ws_row = await resolve_workspace_for_webhook(
+                    conn,
+                    session_id=session_id,
+                    business_phone=str(data.get("businessPhone") or delivery.get("businessPhone") or ""),
+                )
+        except Exception:
+            ws_row = None
+
+    ws_ctx = bind_workspace(ws_row["email"], ws_row) if ws_row and ws_row.get("email") else nullcontext()
+    with ws_ctx:
+        delivery, resolved_name = await _enrich_openwa_delivery(delivery)
+        normalized = _normalize_openwa_delivery(delivery)
+        if not normalized:
+            return {"status": "ok", "events_queued": 0, "ignored_groups": 0}
+
+        if ws_row and ws_row.get("email"):
+            normalized["workspace_email"] = ws_row["email"]
+        if session_id:
+            normalized["openwa_session_id"] = session_id
+
+        if resolved_name and isinstance(normalized.get("whatsappSmbMessageEcho"), dict):
+            normalized["whatsappSmbMessageEcho"]["customerProfile"] = {"name": resolved_name}
+        if normalized.get("source_provider") == "openwa":
+            # Preserve raw JID/lid hint so worker can also re-home any legacy lid contacts
+            raw_d = delivery.get("data") if isinstance(delivery.get("data"), dict) else delivery
+            normalized["openwa_chat_id"] = str(raw_d.get("chatId") or raw_d.get("from") or raw_d.get("to") or "")
+
+        if _single_user_lock_active() and not is_target_lead(normalized):
+            return {"status": "ok", "events_queued": 0, "ignored_groups": 0}
+
+        analysis_ms: float | None = None
+        if pool.is_open and normalized["type"] in ("whatsapp.inbound_message.received", "whatsapp.smb.message.echoes"):
+            try:
+                is_echo = normalized["type"] == "whatsapp.smb.message.echoes"
+                msg_obj = normalized.get("whatsappSmbMessageEcho" if is_echo else "whatsappInboundMessage") or {}
+                msg_phone = str(msg_obj.get("to" if is_echo else "from") or "").strip()
+                msg_text = str((msg_obj.get("text") or {}).get("body") or "")
+                if not msg_text and isinstance(msg_obj.get(str(msg_obj.get("type") or "")), dict):
+                    msg_text = str(msg_obj[str(msg_obj["type"])].get("caption") or "")
+                msg_name = str((msg_obj.get("customerProfile") or {}).get("name") or "").strip() or None
+                if msg_phone:
+                    async with pool.connection() as conn:
+                        analysis_ms = await fast_inline_ingest_message(
+                            conn,
+                            phone=msg_phone,
+                            name=msg_name,
+                            body=msg_text,
+                            raw_type=str(msg_obj.get("type") or "text"),
+                            direction="outbound" if is_echo else "inbound",
+                            source="echo" if is_echo else "live",
+                            wamid=str(msg_obj.get("id") or normalized["id"]),
+                            sent_at=msg_obj.get("timestamp"),
+                        )
+                        await conn.commit()
+            except Exception as exc:
+                logger.debug("Fast inline analysis skipped cleanly (%s)", type(exc).__name__)
 
     await _enqueue_event(normalized["id"], normalized["type"], json.dumps(normalized))
     out: dict[str, object] = {"status": "ok", "events_queued": 1, "ignored_groups": 0}

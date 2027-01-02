@@ -27,6 +27,11 @@ from app.services.sheets import (
     lead_dict_from_db_row,
     message_dict_from_db_row,
 )
+from app.services.workspaces import (
+    current_workspace_email,
+    scoped_setting_key,
+    workspace_snapshot_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,9 +61,9 @@ def _snapshots_root() -> Path:
     raw = (get_settings().sheets_snapshot_dir or "data/sheet_snapshots").strip()
     candidate = Path(raw)
     if candidate.is_absolute():
-        return candidate
+        return workspace_snapshot_dir(candidate)
     backend_dir = Path(__file__).resolve().parents[2]
-    return backend_dir.parent / candidate
+    return workspace_snapshot_dir(backend_dir.parent / candidate)
 
 
 def _local_today_str(now: datetime | None = None) -> str:
@@ -384,14 +389,17 @@ async def _fetch_pre_cutoff_snapshot(conn: Any, cutoff_iso: str) -> tuple[list[d
                 ) AS last_message_body
             FROM leads l
             JOIN contacts c ON c.id = l.contact_id
-            WHERE CAST(l.created_at AS TEXT) < %s
-               OR EXISTS (
-                   SELECT 1 FROM messages m0
-                   WHERE m0.contact_id = c.id AND CAST(m0.sent_at AS TEXT) < %s
-               )
+            WHERE c.workspace_email = %s
+              AND (
+                  CAST(l.created_at AS TEXT) < %s
+                  OR EXISTS (
+                      SELECT 1 FROM messages m0
+                      WHERE m0.contact_id = c.id AND CAST(m0.sent_at AS TEXT) < %s
+                  )
+              )
             ORDER BY l.updated_at DESC
             """,
-            (cutoff_iso, cutoff_iso, cutoff_iso),
+            (current_workspace_email(), cutoff_iso, cutoff_iso, cutoff_iso),
         )
         old_lead_rows = await cur.fetchall()
 
@@ -407,11 +415,11 @@ async def _fetch_pre_cutoff_snapshot(conn: Any, cutoff_iso: str) -> tuple[list[d
             FROM messages m
             JOIN contacts c ON c.id = m.contact_id
             JOIN leads l ON l.contact_id = c.id
-            WHERE CAST(m.sent_at AS TEXT) < %s
+            WHERE c.workspace_email = %s AND CAST(m.sent_at AS TEXT) < %s
             ORDER BY m.sent_at DESC
             LIMIT 1000
             """,
-            (cutoff_iso,),
+            (current_workspace_email(), cutoff_iso),
         )
         old_raw_msgs = await cur.fetchall()
 
@@ -441,7 +449,8 @@ async def run_daily_verification_rollover(
     ).strftime("%Y-%m-%d")
     now_iso = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    state = await _get_setting_json(conn, "daily_sheet_verification")
+    ver_key = scoped_setting_key("daily_sheet_verification")
+    state = await _get_setting_json(conn, ver_key)
     prev_new = state.get("new_snapshot") or {}
     prev_old = state.get("old_snapshot") or {}
 
@@ -455,7 +464,7 @@ async def run_daily_verification_rollover(
         diff = compare_lead_snapshots(old_leads, old_msgs, cur_leads, cur_msgs, old_meta=old_meta, new_meta=new_meta)
         state["new_snapshot"] = new_meta
         state["diff"] = diff
-        await _set_setting_json(conn, "daily_sheet_verification", state)
+        await _set_setting_json(conn, ver_key, state)
         await conn.commit()
         return {**state, "rolled_over": False}
 
@@ -520,7 +529,7 @@ async def run_daily_verification_rollover(
         "diff": diff,
         "history": history,
     }
-    await _set_setting_json(conn, "daily_sheet_verification", new_state)
+    await _set_setting_json(conn, ver_key, new_state)
     await conn.commit()
     return {**new_state, "rolled_over": True}
 
@@ -528,7 +537,8 @@ async def run_daily_verification_rollover(
 async def ensure_daily_rollover_if_due(conn: Any) -> dict[str, Any]:
     """Ensure today's snapshot & verification audit exist (safe to call on worker loop)."""
     today = _local_today_str()
-    state = await _get_setting_json(conn, "daily_sheet_verification")
+    ver_key = scoped_setting_key("daily_sheet_verification")
+    state = await _get_setting_json(conn, ver_key)
     if state.get("last_rollover_date") != today or not (state.get("old_snapshot") or {}).get("dir"):
         return await run_daily_verification_rollover(conn, force=False, today_label=today)
     # Keep today's live New Sheet snapshot synchronized with latest DB state

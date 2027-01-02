@@ -8,6 +8,7 @@ from app.db import pool
 from app.schemas import LeadPatchRequest
 from app.services.excel_workbook import upsert_lead_entry_to_excel
 from app.services.sheets import sync_google_sheet_bidirectional
+from app.services.workspaces import current_workspace_email, workspace_setting
 
 router = APIRouter(prefix="/leads", tags=["leads"], dependencies=[Depends(require_owner)])
 
@@ -18,15 +19,15 @@ async def list_leads(
     stage: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict:
-    conditions: list[str] = []
-    params: list[object] = []
+    conditions: list[str] = ["c.workspace_email = %s"]
+    params: list[object] = [current_workspace_email()]
     if score:
         conditions.append("l.score = %s")
         params.append(score)
     if stage:
         conditions.append("l.stage = %s")
         params.append(stage)
-    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    where = f"WHERE {' AND '.join(conditions)}"
     params.append(limit)
 
     async with pool.connection() as conn:
@@ -144,7 +145,7 @@ async def update_lead(lead_id: UUID, payload: LeadPatchRequest) -> dict:
             contact = await cur.fetchone() or {}
         await conn.commit()
 
-        if settings.google_sheet_id.strip() and settings.google_sheet_auto_sync_enabled:
+        if str(workspace_setting("google_sheet_id", "") or "").strip() and bool(workspace_setting("google_sheet_auto_sync_enabled", True)):
             try:
                 await sync_google_sheet_bidirectional(conn, force_push=True, pull_edits=False)
             except Exception:

@@ -23,6 +23,14 @@ def hash_password(password: str, salt: str | None = None) -> str:
     return f"pbkdf2_sha256${salt_hex}${digest}"
 
 
+def verify_password_against_hash(plain_password: str, stored_hash: str) -> bool:
+    parts = (stored_hash or "").split("$")
+    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+        return False
+    computed = hash_password(plain_password, salt=parts[1])
+    return hmac.compare_digest(computed, stored_hash)
+
+
 def verify_password(plain_password: str) -> bool:
     if settings.owner_password and (
         not settings.owner_password_hash
@@ -30,21 +38,17 @@ def verify_password(plain_password: str) -> bool:
     ):
         return hmac.compare_digest(plain_password, settings.owner_password)
     if settings.owner_password_hash:
-        parts = settings.owner_password_hash.split("$")
-        if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
-            return False
-        computed = hash_password(plain_password, salt=parts[1])
-        return hmac.compare_digest(computed, settings.owner_password_hash)
+        return verify_password_against_hash(plain_password, settings.owner_password_hash)
     if settings.owner_password:
         return hmac.compare_digest(plain_password, settings.owner_password)
     return False
 
 
-def create_access_token(email: str) -> tuple[str, datetime]:
+def create_access_token(email: str, role: str = "owner") -> tuple[str, datetime]:
     expires = datetime.now(timezone.utc) + timedelta(hours=settings.jwt_expire_hours)
     payload = {
-        "sub": email,
-        "role": "owner",
+        "sub": email.strip().lower(),
+        "role": role,
         "iat": datetime.now(timezone.utc),
         "exp": expires,
     }
@@ -86,7 +90,7 @@ def authenticate_owner_token(token: str) -> dict:
     """Accept the local owner JWT or a Supabase Auth token for OWNER_EMAIL."""
     local_payload = _decode_local_token(token)
     if local_payload is not None:
-        if local_payload.get("role") != "owner":
+        if local_payload.get("role") not in ("owner", "user"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Insufficient permissions",

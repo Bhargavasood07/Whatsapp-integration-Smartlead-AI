@@ -42,6 +42,14 @@ from app.services.whapi import (
     get_whatsapp_client,
     normalize_whapi_recipient,
 )
+from app.services.workspaces import (
+    current_workspace_email,
+    extract_sheet_id,
+    is_primary_workspace,
+    sheet_url_for_id,
+    upsert_workspace,
+    workspace_setting,
+)
 from app.services.ycloud import REQUIRED_COEXISTENCE_EVENTS, YCloudClient, YCloudError
 from app.workers.history_import import _extract_body, _parse_ts, _upsert_contact
 from app.workers.message_worker import (
@@ -169,12 +177,13 @@ def _is_placeholder_business_number(raw: str | None) -> bool:
 
 
 async def _resolve_live_business_number() -> str:
-    """Return real WA business phone, auto-syncing from active OpenWA session if .env still has a placeholder."""
-    current = settings.wa_business_number.strip()
+    """Return real WA business phone for the active user workspace, syncing from OpenWA if needed."""
+    current = str(workspace_setting("wa_business_number", "") or "").strip()
     if not _is_placeholder_business_number(current):
         return current
 
-    if settings.openwa_api_key.strip():
+    owa_key = str(workspace_setting("openwa_api_key", settings.openwa_api_key) or "").strip()
+    if owa_key:
         try:
             client = OpenWAClient(max_retries=1)
             sid = await client.resolve_session_id()
@@ -182,7 +191,19 @@ async def _resolve_live_business_number() -> str:
             raw_phone = str(session.get("phone") or "").strip()
             detected = extract_phone_from_openwa(raw_phone) if raw_phone else ""
             if detected and not _is_placeholder_business_number(detected):
-                persist_env_updates({"WA_BUSINESS_NUMBER": detected})
+                if pool.is_open:
+                    async with pool.connection() as conn:
+                        saved_ws = await upsert_workspace(
+                            conn,
+                            email=current_workspace_email(),
+                            wa_business_number=detected,
+                            sync_primary_env=False,
+                        )
+                        from app.services.workspaces import _WS_ROW_CTX
+
+                        _WS_ROW_CTX.set(saved_ws)
+                if is_primary_workspace():
+                    persist_env_updates({"WA_BUSINESS_NUMBER": detected})
                 return detected
         except (httpx.HTTPStatusError, httpx.RequestError, OpenWAError, ValueError):
             pass
@@ -266,6 +287,7 @@ async def _claim_and_run_pending_jobs(conn: Any, limit: int = 10) -> int:
 
 @router.get("/status")
 async def automation_status() -> dict:
+    ws = current_workspace_email()
     async with pool.connection() as conn:
         mode, observe_only, auto_send = await get_runtime_mode(conn)
         async with conn.cursor() as cur:
@@ -276,10 +298,11 @@ async def automation_status() -> dict:
                     m.body, m.source, m.delivery_status, m.sent_at
                 FROM messages m
                 JOIN contacts c ON c.id = m.contact_id
-                WHERE m.direction = 'outbound'
+                WHERE m.direction = 'outbound' AND c.workspace_email = %s
                 ORDER BY m.sent_at DESC
                 LIMIT 20
-                """
+                """,
+                (ws,),
             )
             outbound_messages = await cur.fetchall()
 
@@ -293,9 +316,11 @@ async def automation_status() -> dict:
                 JOIN contacts c ON c.id = d.contact_id
                 LEFT JOIN messages m ON m.id = d.message_id
                 LEFT JOIN leads l ON l.contact_id = c.id
+                WHERE c.workspace_email = %s
                 ORDER BY d.created_at DESC
                 LIMIT 20
-                """
+                """,
+                (ws,),
             )
             recent_drafts = await cur.fetchall()
 
@@ -507,6 +532,7 @@ async def simulate_inbound_and_automate(payload: SimulateInboundRequest) -> dict
 
 @router.get("/agent-status")
 async def get_agent_status() -> dict[str, Any]:
+    ws = current_workspace_email()
     async with pool.connection() as conn:
         mode, observe_only, auto_send = await get_runtime_mode(conn)
         async with conn.cursor() as cur:
@@ -524,11 +550,23 @@ async def get_agent_status() -> dict[str, Any]:
             )
             failed_jobs = await cur.fetchall()
 
-            await cur.execute("SELECT source, COUNT(*) AS cnt FROM messages GROUP BY source")
+            await cur.execute(
+                """
+                SELECT m.source, COUNT(*) AS cnt
+                FROM messages m
+                JOIN contacts c ON c.id = m.contact_id
+                WHERE c.workspace_email = %s
+                GROUP BY m.source
+                """,
+                (ws,),
+            )
             src_rows = await cur.fetchall()
             msg_by_source = {str(r["source"]): int(r["cnt"] or 0) for r in src_rows}
 
-            await cur.execute("SELECT COUNT(*) AS cnt FROM leads")
+            await cur.execute(
+                "SELECT COUNT(*) AS cnt FROM leads l JOIN contacts c ON c.id = l.contact_id WHERE c.workspace_email = %s",
+                (ws,),
+            )
             lead_row = await cur.fetchone() or {}
 
             await cur.execute(
@@ -537,30 +575,37 @@ async def get_agent_status() -> dict[str, Any]:
             recent_events = await cur.fetchall()
 
     business_number = await _resolve_live_business_number()
+    sheet_id = extract_sheet_id(str(workspace_setting("google_sheet_id", "") or ""))
+    owa_key = str(workspace_setting("openwa_api_key", settings.openwa_api_key) or "").strip()
+    owa_url = str(workspace_setting("openwa_base_url", settings.openwa_base_url) or settings.openwa_base_url)
+    owa_sid = str(workspace_setting("openwa_session_id", "") or "")
+    ws_prov = str(workspace_setting("whatsapp_provider", settings.whatsapp_provider) or settings.whatsapp_provider)
+    active_prov = ws_prov if ws_prov in ("openwa", "whapi", "ycloud", "meta") else settings.active_whatsapp_provider
     return {
+        "workspace_email": ws,
         "mode": mode,
         "observe_only_mode": observe_only,
         "auto_send_enabled": auto_send,
         "ycloud_configured": bool(settings.ycloud_api_key and business_number),
         "ycloud_api_key_set": bool(settings.ycloud_api_key),
         "ycloud_webhook_configured": bool(settings.ycloud_webhook_secret),
-        "openwa_configured": bool(settings.openwa_api_key),
-        "openwa_base_url": settings.openwa_base_url,
-        "openwa_session_id": settings.openwa_session_id,
+        "openwa_configured": bool(owa_key),
+        "openwa_base_url": owa_url,
+        "openwa_session_id": owa_sid,
         "openwa_webhook_secret_configured": bool(settings.openwa_webhook_secret),
         "whapi_configured": bool(settings.whapi_api_token),
         "whapi_webhook_secret_configured": bool(settings.whapi_webhook_secret),
-        "active_whatsapp_provider": settings.active_whatsapp_provider,
+        "active_whatsapp_provider": active_prov,
         "meta_verify_configured": bool(settings.whatsapp_verify_token),
         "meta_secret_configured": bool(settings.whatsapp_app_secret),
         "gemini_configured": bool(settings.gemini_api_key),
-        "google_sheet_configured": bool(settings.google_sheet_id.strip()),
-        "google_sheet_id": settings.google_sheet_id.strip(),
-        "google_sheet_url": settings.google_sheet_url,
-        "google_sheet_tab": settings.google_sheet_tab,
-        "google_sheet_auto_sync_enabled": bool(settings.google_sheet_auto_sync_enabled),
-        "google_sheet_sync_interval_seconds": settings.effective_sheet_sync_interval,
-        "dashboard_refresh_seconds": settings.effective_dashboard_refresh_seconds,
+        "google_sheet_configured": bool(sheet_id),
+        "google_sheet_id": sheet_id,
+        "google_sheet_url": sheet_url_for_id(sheet_id),
+        "google_sheet_tab": str(workspace_setting("google_sheet_tab", settings.google_sheet_tab) or "WhatsAppLeads"),
+        "google_sheet_auto_sync_enabled": bool(workspace_setting("google_sheet_auto_sync_enabled", True)),
+        "google_sheet_sync_interval_seconds": max(5, min(30, int(workspace_setting("google_sheet_sync_interval_seconds", 15) or 15))),
+        "dashboard_refresh_seconds": max(2, min(30, int(workspace_setting("dashboard_refresh_seconds", 2) or 2))),
         "excel_sync_enabled": bool(settings.excel_sync_enabled),
         "n8n_base_url": settings.n8n_base_url,
         "wa_business_number": business_number,
@@ -634,7 +679,24 @@ async def connect_ycloud_agent(payload: ConnectYCloudRequest) -> dict[str, Any]:
     if payload.gemini_api_key.strip():
         env_updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
 
-    written_files = persist_env_updates(env_updates)
+    written_files: list[str] = []
+    if is_primary_workspace():
+        written_files = persist_env_updates(env_updates)
+    elif payload.gemini_api_key.strip():
+        persist_env_updates({"GEMINI_API_KEY": payload.gemini_api_key.strip()})
+
+    if pool.is_open:
+        async with pool.connection() as conn:
+            saved_ws = await upsert_workspace(
+                conn,
+                email=current_workspace_email(),
+                wa_business_number=detected_number or (payload.wa_business_number.strip() if payload.wa_business_number.strip() else None),
+                whatsapp_provider="ycloud",
+                sync_primary_env=False,
+            )
+            from app.services.workspaces import _WS_ROW_CTX
+
+            _WS_ROW_CTX.set(saved_ws)
     public_health_ok = await _check_public_health(base_url)
 
     already_existed = bool(endpoint.get("already_existed", False))
@@ -676,7 +738,23 @@ async def configure_meta_webhook(payload: ConfigureMetaRequest) -> dict[str, Any
     if payload.gemini_api_key.strip():
         env_updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
 
-    written_files = persist_env_updates(env_updates)
+    written_files: list[str] = []
+    if is_primary_workspace():
+        written_files = persist_env_updates(env_updates)
+    elif payload.gemini_api_key.strip():
+        persist_env_updates({"GEMINI_API_KEY": payload.gemini_api_key.strip()})
+
+    if pool.is_open:
+        async with pool.connection() as conn:
+            saved_ws = await upsert_workspace(
+                conn,
+                email=current_workspace_email(),
+                whatsapp_provider="meta",
+                sync_primary_env=False,
+            )
+            from app.services.workspaces import _WS_ROW_CTX
+
+            _WS_ROW_CTX.set(saved_ws)
     return {
         "status": "configured",
         "meta_verify_configured": True,
@@ -743,7 +821,25 @@ async def connect_whapi_agent(payload: ConnectWhapiRequest) -> dict[str, Any]:
     if payload.google_sheet_id.strip():
         env_updates["GOOGLE_SHEET_ID"] = payload.google_sheet_id.strip()
 
-    written_files = persist_env_updates(env_updates)
+    written_files: list[str] = []
+    if is_primary_workspace():
+        written_files = persist_env_updates(env_updates)
+    elif payload.gemini_api_key.strip():
+        persist_env_updates({"GEMINI_API_KEY": payload.gemini_api_key.strip()})
+
+    if pool.is_open:
+        async with pool.connection() as conn:
+            saved_ws = await upsert_workspace(
+                conn,
+                email=current_workspace_email(),
+                wa_business_number=detected_number or (payload.wa_business_number.strip() if payload.wa_business_number.strip() else None),
+                whatsapp_provider="whapi",
+                google_sheet_id=payload.google_sheet_id.strip() or None,
+                sync_primary_env=False,
+            )
+            from app.services.workspaces import _WS_ROW_CTX
+
+            _WS_ROW_CTX.set(saved_ws)
     channel_status = (
         (health.get("status") or {}).get("text")
         if isinstance(health.get("status"), dict)
@@ -1104,16 +1200,16 @@ def _extract_openwa_history_body(msg: dict[str, Any]) -> tuple[str, str]:
 
 @router.post("/connect-openwa")
 async def connect_openwa_agent(payload: ConnectOpenWARequest | None = None) -> dict[str, Any]:
-    """Connect/start OpenWA session, register n8n or direct webhook, and persist env settings."""
+    """Connect/start OpenWA session, register n8n or direct webhook, and persist workspace/env settings."""
     req = payload or ConnectOpenWARequest()
-    api_key = (req.openwa_api_key or settings.openwa_api_key).strip()
+    api_key = (req.openwa_api_key or str(workspace_setting("openwa_api_key", settings.openwa_api_key) or "")).strip()
     if not api_key:
         raise HTTPException(
             status_code=400,
             detail="OPENWA_API_KEY is required (found in OpenWA container startup logs or /app/data/.api-key).",
         )
-    base_url = (req.openwa_base_url or settings.openwa_base_url or "http://localhost:2785").strip().rstrip("/")
-    requested_sid = (req.openwa_session_id or settings.openwa_session_id).strip()
+    base_url = (req.openwa_base_url or str(workspace_setting("openwa_base_url", settings.openwa_base_url) or "http://localhost:2785")).strip().rstrip("/")
+    requested_sid = (req.openwa_session_id or str(workspace_setting("openwa_session_id", "") or "")).strip()
     client = OpenWAClient(api_key=api_key, base_url=base_url, session_id=requested_sid)
 
     try:
@@ -1217,7 +1313,28 @@ async def connect_openwa_agent(payload: ConnectOpenWARequest | None = None) -> d
     if req.google_sheet_id.strip():
         env_updates["GOOGLE_SHEET_ID"] = req.google_sheet_id.strip()
 
-    written_files = persist_env_updates(env_updates)
+    written_files: list[str] = []
+    if is_primary_workspace():
+        written_files = persist_env_updates(env_updates)
+    elif req.gemini_api_key.strip():
+        persist_env_updates({"GEMINI_API_KEY": req.gemini_api_key.strip()})
+
+    if pool.is_open:
+        async with pool.connection() as conn:
+            saved_ws = await upsert_workspace(
+                conn,
+                email=current_workspace_email(),
+                wa_business_number=detected_number or (req.wa_business_number.strip() if req.wa_business_number.strip() else None),
+                whatsapp_provider="openwa",
+                openwa_session_id=session_id,
+                openwa_base_url=base_url,
+                openwa_api_key=api_key if req.openwa_api_key.strip() else None,
+                google_sheet_id=req.google_sheet_id.strip() or None,
+                sync_primary_env=False,
+            )
+            from app.services.workspaces import _WS_ROW_CTX
+
+            _WS_ROW_CTX.set(saved_ws)
     next_step = (
         "OpenWA session is connected & ready!"
         if status == "ready"
@@ -1244,12 +1361,15 @@ async def connect_openwa_agent(payload: ConnectOpenWARequest | None = None) -> d
 @router.get("/openwa-session")
 async def get_openwa_session_status() -> dict[str, Any]:
     """Return live OpenWA session state, QR data URL (if qr_ready), and registered webhooks."""
-    if not settings.openwa_api_key.strip():
+    owa_key = str(workspace_setting("openwa_api_key", settings.openwa_api_key) or "").strip()
+    owa_url = str(workspace_setting("openwa_base_url", settings.openwa_base_url) or settings.openwa_base_url)
+    owa_sid = str(workspace_setting("openwa_session_id", "") or "")
+    if not owa_key:
         return {
             "configured": False,
             "status": "not_configured",
-            "base_url": settings.openwa_base_url,
-            "session_id": settings.openwa_session_id,
+            "base_url": owa_url,
+            "session_id": owa_sid,
         }
 
     client = OpenWAClient()
@@ -1260,16 +1380,16 @@ async def get_openwa_session_status() -> dict[str, Any]:
         return {
             "configured": True,
             "status": "error",
-            "base_url": settings.openwa_base_url,
-            "session_id": settings.openwa_session_id,
+            "base_url": owa_url,
+            "session_id": owa_sid,
             "error": str(exc),
         }
     except OpenWAError as exc:
         return {
             "configured": True,
             "status": "unreachable",
-            "base_url": settings.openwa_base_url,
-            "session_id": settings.openwa_session_id,
+            "base_url": owa_url,
+            "session_id": owa_sid,
             "error": str(exc),
         }
 
@@ -1290,17 +1410,30 @@ async def get_openwa_session_status() -> dict[str, Any]:
 
     raw_phone = str(session.get("phone") or "").strip()
     phone = extract_phone_from_openwa(raw_phone) if raw_phone else ""
+    cur_biz = str(workspace_setting("wa_business_number", "") or "")
     if (
         phone
         and sess_status == "ready"
         and not _is_placeholder_business_number(phone)
-        and _is_placeholder_business_number(settings.wa_business_number)
+        and _is_placeholder_business_number(cur_biz)
     ):
-        persist_env_updates({"WA_BUSINESS_NUMBER": phone})
+        if pool.is_open:
+            async with pool.connection() as conn:
+                saved_ws = await upsert_workspace(
+                    conn,
+                    email=current_workspace_email(),
+                    wa_business_number=phone,
+                    sync_primary_env=False,
+                )
+                from app.services.workspaces import _WS_ROW_CTX
+
+                _WS_ROW_CTX.set(saved_ws)
+        if is_primary_workspace():
+            persist_env_updates({"WA_BUSINESS_NUMBER": phone})
 
     return {
         "configured": True,
-        "base_url": settings.openwa_base_url,
+        "base_url": owa_url,
         "session_id": sid,
         "name": session.get("name"),
         "status": sess_status,
@@ -1316,7 +1449,7 @@ async def get_openwa_session_status() -> dict[str, Any]:
 @router.post("/openwa-pairing-code")
 async def request_openwa_pairing_code(payload: OpenWAPairingRequest) -> dict[str, Any]:
     """Request an 8-character WhatsApp Linked Devices pairing code for phone number login."""
-    if not settings.openwa_api_key.strip():
+    if not str(workspace_setting("openwa_api_key", settings.openwa_api_key) or "").strip():
         raise HTTPException(
             status_code=400,
             detail="OPENWA_API_KEY is not configured yet. Connect your Live Backend Bridge or enter your OpenWA API Key first.",

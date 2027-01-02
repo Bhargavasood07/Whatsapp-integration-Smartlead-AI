@@ -55,9 +55,11 @@ class OpenWAClient:
         session_id: str | None = None,
         max_retries: int = 3,
     ) -> None:
-        self.api_key = (settings.openwa_api_key if api_key is None else api_key).strip()
-        self.base_url = (settings.openwa_base_url if base_url is None else base_url).rstrip("/")
-        self.session_id = (settings.openwa_session_id if session_id is None else session_id).strip()
+        from app.services.workspaces import workspace_setting
+
+        self.api_key = str((workspace_setting("openwa_api_key", settings.openwa_api_key) if api_key is None else api_key) or "").strip()
+        self.base_url = str((workspace_setting("openwa_base_url", settings.openwa_base_url) if base_url is None else base_url) or settings.openwa_base_url).rstrip("/")
+        self.session_id = str((workspace_setting("openwa_session_id", settings.openwa_session_id) if session_id is None else session_id) or "").strip()
         self.max_retries = max_retries
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:

@@ -8,6 +8,7 @@ from app.db import pool
 from app.schemas import ApproveDraftRequest, RejectDraftRequest
 from app.services.openwa import OpenWAError
 from app.services.whapi import WhapiError, get_whatsapp_client
+from app.services.workspaces import current_workspace_email
 from app.services.ycloud import YCloudError
 
 logger = logging.getLogger(__name__)
@@ -46,11 +47,11 @@ async def list_drafts(
                 FROM drafts d
                 JOIN contacts c ON c.id = d.contact_id
                 LEFT JOIN messages m ON m.id = d.message_id
-                WHERE d.status = %s
+                WHERE d.status = %s AND c.workspace_email = %s
                 ORDER BY d.created_at DESC
                 LIMIT %s
                 """,
-                (status, limit),
+                (status, current_workspace_email(), limit),
             )
             rows = await cur.fetchall()
     return {"items": rows, "count": len(rows)}

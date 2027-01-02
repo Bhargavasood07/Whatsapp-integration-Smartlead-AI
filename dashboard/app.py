@@ -2,6 +2,7 @@ import altair as alt
 import httpx
 import pandas as pd
 import streamlit as st
+import urllib.parse
 
 import api_client
 import ui_theme
@@ -26,23 +27,62 @@ if not st.session_state.get("token"):
             ),
             unsafe_allow_html=True,
         )
-        with st.form("login_form"):
-            email = st.text_input("Owner Email", placeholder="owner@omission.in")
-            password = st.text_input("Password", type="password", placeholder="Enter password")
-            if st.form_submit_button("Sign In to SmartLead", type="primary", width="stretch"):
-                clean_email = email.strip()
-                try:
-                    data = api_client.login(clean_email, password)
-                    st.session_state["token"] = data["access_token"]
-                    st.session_state["owner_email"] = clean_email
-                    st.rerun()
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code == 401:
-                        st.error("Invalid email or password.")
-                    else:
-                        st.error(f"Sign-in error (HTTP {exc.response.status_code}): {exc.response.text[:200]}")
-                except Exception as exc:
-                    st.error(f"Backend connection error: {exc}")
+        tab_signin, tab_register = st.tabs(["🔐 Sign In", "➕ Create New User"])
+        with tab_signin:
+            with st.form("login_form"):
+                email = st.text_input("Owner / User Email", placeholder="owner@omission.in")
+                password = st.text_input("Password", type="password", placeholder="Enter password")
+                if st.form_submit_button("Sign In to SmartLead", type="primary", width="stretch"):
+                    clean_email = email.strip()
+                    try:
+                        data = api_client.login(clean_email, password)
+                        st.session_state["token"] = data["access_token"]
+                        st.session_state["owner_email"] = clean_email
+                        st.rerun()
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code == 401:
+                            st.error("Invalid email or password.")
+                        else:
+                            st.error(f"Sign-in error (HTTP {exc.response.status_code}): {exc.response.text[:200]}")
+                    except Exception as exc:
+                        st.error(f"Backend connection error: {exc}")
+        with tab_register:
+            with st.form("create_user_login_form"):
+                reg_email = st.text_input("User Email", placeholder="user2@omission.in")
+                reg_name = st.text_input("Display Name", placeholder="Sales Rep / Store 2")
+                reg_pwd = st.text_input("Password", type="password", placeholder="Minimum 4 characters")
+                reg_wa = st.text_input("WhatsApp Business Number (with country code)", placeholder="+91 98XXXXXXXX")
+                reg_sheet = st.text_input(
+                    "New Google Spreadsheet URL or ID (leave blank to auto-create)",
+                    placeholder="https://docs.google.com/spreadsheets/d/...",
+                )
+                reg_auto = st.checkbox("Auto-create a brand-new Google Sheet automatically", value=True)
+                if st.form_submit_button("✨ Create User & Sign In", type="primary", width="stretch"):
+                    try:
+                        res = api_client.register(
+                            reg_email,
+                            reg_pwd,
+                            display_name=reg_name,
+                            wa_business_number=reg_wa,
+                            google_sheet_id=reg_sheet,
+                            auto_create_sheet=reg_auto,
+                        )
+                        st.session_state["token"] = res["access_token"]
+                        ws_info = res.get("workspace") or {}
+                        st.session_state["owner_email"] = ws_info.get("email") or reg_email.strip().lower()
+                        if res.get("created_remote_sheet"):
+                            st.session_state["overview_flash"] = (
+                                f"Account created with WhatsApp `{ws_info.get('wa_business_number') or 'unset'}` "
+                                f"and brand-new Google Sheet `{ws_info.get('google_sheet_id')}`!"
+                            )
+                        else:
+                            st.session_state["overview_flash"] = (
+                                f"Account created for `{st.session_state['owner_email']}`! "
+                                "Visit 'Users and Sheets' or expand User Settings below to assign/create a Google Sheet URL."
+                            )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not create user: {api_client.format_http_error(exc)}")
     st.stop()
 
 try:
@@ -80,6 +120,78 @@ ui_theme.render_hero(
 
 if conn_info.get("fallback_reason"):
     st.warning(conn_info["fallback_reason"])
+
+if st.session_state.get("overview_flash"):
+    st.success(st.session_state.pop("overview_flash"))
+
+active_ws_email = str(health.get("workspace_email") or st.session_state.get("owner_email") or "").strip().lower()
+active_wa_num = str(health.get("wa_business_number") or "").strip()
+active_sheet_id = str(health.get("google_sheet_id") or "").strip()
+
+with st.expander(
+    f"👤 User Settings · `{active_ws_email}` | 📱 WhatsApp: `{active_wa_num or 'Not Set'}` | 📊 Sheet: `{active_sheet_id[:16] + '...' if len(active_sheet_id) > 16 else (active_sheet_id or 'Needs New Sheet')}`",
+    expanded=False,
+):
+    try:
+        cur_ws = (api_client.get("/workspaces/current").get("workspace") or {})
+    except Exception:
+        cur_ws = {
+            "email": active_ws_email,
+            "wa_business_number": active_wa_num,
+            "google_sheet_url": sheet_url,
+            "google_sheet_id": active_sheet_id,
+            "openwa_session_id": "",
+        }
+    q_c1, q_c2 = st.columns([2.2, 1.2])
+    q_c1.caption("Change this user's WhatsApp Business Number or assign a new Google Spreadsheet URL, then click **Save**.")
+    if q_c2.button("🆕 Create New Spreadsheet", key="ov_create_sheet_btn", width="stretch"):
+        try:
+            cres = api_client.post(f"/workspaces/{urllib.parse.quote(active_ws_email, safe='')}/create-sheet", {})
+            if cres.get("created_remote"):
+                st.cache_data.clear()
+                st.session_state["overview_flash"] = cres.get("message") or "Created brand-new Google Spreadsheet & saved!"
+                st.rerun()
+            else:
+                st.info(cres.get("message") or "Paste your new Google Sheet URL below and click Save Changes.")
+                st.link_button("Open Google Sheets (sheets.new)", "https://sheets.new")
+        except Exception as exc:
+            st.error(f"Could not create spreadsheet: {api_client.format_http_error(exc)}")
+
+    with st.form("overview_workspace_quick_edit"):
+        oe1, oe2, oe3 = st.columns([1.2, 1.8, 1.0])
+        new_wa_in = oe1.text_input(
+            "WhatsApp Business Number",
+            value=cur_ws.get("wa_business_number") or active_wa_num,
+            placeholder="+919876543210",
+        )
+        new_sheet_in = oe2.text_input(
+            "User's Google Spreadsheet URL or ID",
+            value=cur_ws.get("google_sheet_url") or cur_ws.get("google_sheet_id") or sheet_url,
+            placeholder="https://docs.google.com/spreadsheets/d/...",
+        )
+        new_sid_in = oe3.text_input(
+            "OpenWA Session ID",
+            value=cur_ws.get("openwa_session_id") or "",
+            placeholder="smartlead / wa_user2",
+        )
+        if st.form_submit_button("💾 Save WhatsApp Number & Spreadsheet Changes", type="primary"):
+            try:
+                api_client.put(
+                    "/workspaces/current",
+                    {
+                        "wa_business_number": new_wa_in.strip(),
+                        "google_sheet_id": new_sheet_in.strip(),
+                        "openwa_session_id": new_sid_in.strip() or None,
+                    },
+                )
+                st.cache_data.clear()
+                st.session_state["overview_flash"] = (
+                    f"Saved changes for `{active_ws_email}`: WhatsApp `{new_wa_in.strip() or 'unset'}`, "
+                    f"Spreadsheet updated!"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not save changes: {api_client.format_http_error(exc)}")
 
 if conn_info.get("is_cloud") or conn_info.get("is_embedded"):
     with st.expander(

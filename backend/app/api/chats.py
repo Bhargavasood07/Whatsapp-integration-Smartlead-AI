@@ -11,6 +11,7 @@ from app.services.export_parser import parse_export_text
 from app.services.gemini import gemini_service
 from app.services.scoring import compute_lead_score, followup_plan_for
 from app.services.takeover import pause_until
+from app.services.workspaces import current_workspace_email
 from app.workers.message_worker import _demo_text_analysis
 
 router = APIRouter(prefix="/chats", tags=["chats"], dependencies=[Depends(require_owner)])
@@ -67,13 +68,14 @@ async def list_chats(
                     ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
                     LIMIT 1
                 )
+                WHERE c.workspace_email = %s
                 ORDER BY COALESCE(
                     (SELECT MAX(sent_at) FROM messages m WHERE m.contact_id = c.id),
                     c.updated_at
                 ) DESC
                 LIMIT %s OFFSET %s
                 """,
-                (limit, offset),
+                (current_workspace_email(), limit, offset),
             )
             rows = await cur.fetchall()
     return {"items": rows, "count": len(rows)}
@@ -91,8 +93,8 @@ async def list_inbox_messages(
     offset: int = Query(default=0, ge=0),
 ) -> dict:
     """Message-level inbox for WhatsApp Inbox UI & Excel Online sync monitoring."""
-    conditions: list[str] = []
-    params: list[object] = []
+    conditions: list[str] = ["c.workspace_email = %s"]
+    params: list[object] = [current_workspace_email()]
 
     if search and search.strip():
         q = f"%{search.strip().lower()}%"
@@ -177,7 +179,9 @@ async def list_inbox_messages(
                     LIMIT 1
                 )
                 LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
-                """
+                WHERE c.workspace_email = %s
+                """,
+                (current_workspace_email(),),
             )
             stats = await cur.fetchone() or {}
 
@@ -215,10 +219,11 @@ async def messages_feed(limit: int = Query(default=50, ge=1, le=200)) -> dict:
                     LIMIT 1
                 )
                 LEFT JOIN excel_message_sync s ON s.message_id = m.id
+                WHERE c.workspace_email = %s
                 ORDER BY m.sent_at DESC
                 LIMIT %s
                 """,
-                (limit,),
+                (current_workspace_email(), limit),
             )
             rows = await cur.fetchall()
     return {"items": rows, "count": len(rows)}
@@ -341,14 +346,14 @@ async def import_whatsapp_export(payload: ChatExportImportRequest) -> dict:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                INSERT INTO contacts (phone, name, last_inbound_at)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (phone) DO UPDATE SET
+                INSERT INTO contacts (workspace_email, phone, name, last_inbound_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (workspace_email, phone) DO UPDATE SET
                     name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
                     updated_at = NOW()
                 RETURNING id
                 """,
-                (phone, (payload.contact_name or "").strip() or None, latest_ts),
+                (current_workspace_email(), phone, (payload.contact_name or "").strip() or None, latest_ts),
             )
             contact_id = str((await cur.fetchone())["id"])
 

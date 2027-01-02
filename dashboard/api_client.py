@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import urllib.parse
 
 import httpx
 import streamlit as st
@@ -25,6 +26,7 @@ _SECRET_KEYS = (
     "JWT_SECRET",
     "DATABASE_URL",
     "LOCAL_DEMO_MODE",
+    "WA_BUSINESS_NUMBER",
     "GOOGLE_SHEET_ID",
     "GOOGLE_SHEET_TAB",
     "GOOGLE_SHEET_MESSAGES_TAB",
@@ -336,6 +338,18 @@ def _request(
     return resp
 
 
+def format_http_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            detail = exc.response.json().get("detail")
+            if detail:
+                return str(detail)
+        except Exception:
+            pass
+        return f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+    return str(exc)
+
+
 def login(email: str, password: str) -> dict[str, Any]:
     resp = _request(
         "POST",
@@ -344,6 +358,44 @@ def login(email: str, password: str) -> dict[str, Any]:
         timeout=15.0,
     )
     return resp.json()
+
+
+def register(
+    email: str,
+    password: str,
+    *,
+    display_name: str = "",
+    wa_business_number: str = "",
+    google_sheet_id: str = "",
+    auto_create_sheet: bool = True,
+) -> dict[str, Any]:
+    resp = _request(
+        "POST",
+        "/auth/register",
+        json_body={
+            "email": email.strip(),
+            "password": password,
+            "display_name": display_name.strip(),
+            "wa_business_number": wa_business_number.strip(),
+            "google_sheet_id": google_sheet_id.strip(),
+            "auto_create_sheet": bool(auto_create_sheet),
+        },
+        timeout=25.0,
+    )
+    return resp.json()
+
+
+def switch_workspace(target_email: str) -> dict[str, Any]:
+    encoded = urllib.parse.quote(target_email.strip().lower(), safe="")
+    data = post(f"/workspaces/{encoded}/switch", {})
+    if data.get("access_token"):
+        st.session_state["token"] = data["access_token"]
+        st.session_state["owner_email"] = (data.get("workspace") or {}).get("email") or target_email.strip().lower()
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+    return data
 
 
 def get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:

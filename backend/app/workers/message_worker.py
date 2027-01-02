@@ -7,6 +7,7 @@ In OBSERVE_ONLY_MODE=true (MVP default):
   - NEVER sends or queues automated WhatsApp replies; manual chat stays 100% manual.
 """
 
+from contextlib import nullcontext
 import asyncio
 import json
 import logging
@@ -40,6 +41,13 @@ from app.services.scoring import (
     followup_plan_for,
 )
 from app.services.sheets import notify_n8n, record_analysis_metrics, sync_google_sheet_bidirectional
+from app.services.workspaces import (
+    bind_workspace,
+    get_workspace,
+    list_workspace_rows,
+    resolve_workspace_for_webhook,
+    workspace_setting,
+)
 from app.services.takeover import (
     _to_utc_datetime,
     is_chat_paused,
@@ -502,19 +510,28 @@ async def _process_route_event(conn: Any, payload: dict[str, Any]) -> None:
     if isinstance(raw_event, str):
         raw_event = json.loads(raw_event)
 
-    if event_type == "whatsapp.inbound_message.received":
-        await _handle_inbound(conn, raw_event)
-    elif event_type == "whatsapp.smb.history":
-        for cid in await handle_history_event(conn, raw_event, settings.wa_business_number):
-            await _enqueue_analysis(conn, cid)
-    elif event_type == "whatsapp.smb.message.echoes":
-        await _handle_echo(conn, raw_event)
-    elif event_type == "whatsapp.smb.app.state.sync":
-        await handle_app_state_sync(conn, raw_event)
-    elif event_type == "whatsapp.message.updated":
-        await _handle_message_updated(conn, raw_event)
-    else:
-        logger.info("Ignoring unsupported event type: %s", event_type)
+    ws_row = await resolve_workspace_for_webhook(
+        conn,
+        session_id=str(raw_event.get("openwa_session_id") or ""),
+        business_phone=str(raw_event.get("businessNumber") or ""),
+        workspace_email=str(raw_event.get("workspace_email") or ""),
+    )
+    ws_ctx: Any = bind_workspace(ws_row["email"], ws_row) if ws_row and ws_row.get("email") else nullcontext()
+    with ws_ctx:
+        biz_number = str(workspace_setting("wa_business_number", "") or settings.wa_business_number or "")
+        if event_type == "whatsapp.inbound_message.received":
+            await _handle_inbound(conn, raw_event)
+        elif event_type == "whatsapp.smb.history":
+            for cid in await handle_history_event(conn, raw_event, biz_number):
+                await _enqueue_analysis(conn, cid)
+        elif event_type == "whatsapp.smb.message.echoes":
+            await _handle_echo(conn, raw_event)
+        elif event_type == "whatsapp.smb.app.state.sync":
+            await handle_app_state_sync(conn, raw_event)
+        elif event_type == "whatsapp.message.updated":
+            await _handle_message_updated(conn, raw_event)
+        else:
+            logger.info("Ignoring unsupported event type: %s", event_type)
 
 
 async def _process_generate_reply(conn: Any, payload: dict[str, Any]) -> None:
@@ -783,10 +800,32 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
 
     latest_customer_msg = customer[-1]
     async with conn.cursor() as cur:
-        await cur.execute("SELECT phone, name, bot_paused_until FROM contacts WHERE id = %s", (contact_id,))
+        await cur.execute("SELECT phone, name, bot_paused_until, workspace_email FROM contacts WHERE id = %s", (contact_id,))
         contact_row = await cur.fetchone() or {}
         await cur.execute("SELECT score FROM leads WHERE contact_id = %s ORDER BY COALESCE(order_number, 1) DESC LIMIT 1", (contact_id,))
         before = await cur.fetchone()
+
+    ws_email = str(contact_row.get("workspace_email") or "").strip()
+    ws_row = await get_workspace(conn, ws_email) if ws_email else None
+    ws_ctx: Any = bind_workspace(ws_row["email"], ws_row) if ws_row and ws_row.get("email") else nullcontext()
+    with ws_ctx:
+        await _run_marketing_analysis_for_contact(
+            conn, t0=t0, contact_id=contact_id, thread=thread, customer=customer,
+            latest_customer_msg=latest_customer_msg, contact_row=contact_row, before=before,
+        )
+
+
+async def _run_marketing_analysis_for_contact(
+    conn: Any,
+    *,
+    t0: float,
+    contact_id: str,
+    thread: list[dict[str, Any]],
+    customer: list[str],
+    latest_customer_msg: str,
+    contact_row: dict[str, Any],
+    before: dict[str, Any] | None,
+) -> None:
 
     paused_now = is_chat_paused(contact_row.get("bot_paused_until"))
     sender_name = str(contact_row.get("name") or "").strip() or None
@@ -912,7 +951,9 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
             },
         )
 
-    if settings.google_sheet_auto_sync_enabled and settings.google_sheet_id.strip():
+    auto_sync = bool(workspace_setting("google_sheet_auto_sync_enabled", True))
+    sheet_id = str(workspace_setting("google_sheet_id", "") or "").strip()
+    if auto_sync and sheet_id:
         try:
             await record_analysis_metrics(
                 conn,
@@ -1248,35 +1289,48 @@ async def _maybe_catchup_openwa(last_sync_at: float, interval_seconds: float = 1
     from app.services.openwa import OpenWAClient
     from app.services.openwa_sync import ensure_direct_smartlead_webhook, sync_openwa_recent_messages
 
-    if not settings.openwa_api_key.strip():
-        return last_sync_at
     now = time.monotonic()
     if last_sync_at > 0 and (now - last_sync_at) < interval_seconds:
         return last_sync_at
 
     is_first = last_sync_at == 0.0
     try:
-        client = OpenWAClient()
-        sid = await client.resolve_session_id()
-        await ensure_direct_smartlead_webhook(client, sid)
         async with pool.connection() as conn:
-            res = await sync_openwa_recent_messages(
-                conn,
-                chat_limit=20 if is_first else 6,
-                messages_per_chat=25 if is_first else 12,
-                analyze=True,
-                max_age_days=14,
-                only_changed=not is_first,
-                redrive_failures=is_first,
-                live_recent_cutoff_hours=24,
-                client=client,
-            )
-            if res.get("messages_inserted") or res.get("contacts_repaired"):
-                logger.info(
-                    "OpenWA catch-up sync: %s inserted, %s repaired",
-                    res.get("messages_inserted", 0),
-                    res.get("contacts_repaired", 0),
-                )
+            ws_rows = await list_workspace_rows(conn)
+            seen_sids: set[str] = set()
+            for ws in ws_rows:
+                with bind_workspace(ws["email"], ws):
+                    api_key = str(workspace_setting("openwa_api_key", "") or settings.openwa_api_key).strip()
+                    if not api_key:
+                        continue
+                    client = OpenWAClient()
+                    try:
+                        sid = await client.resolve_session_id()
+                    except Exception:
+                        continue
+                    if sid and sid in seen_sids:
+                        continue
+                    if sid:
+                        seen_sids.add(sid)
+                    await ensure_direct_smartlead_webhook(client, sid)
+                    res = await sync_openwa_recent_messages(
+                        conn,
+                        chat_limit=20 if is_first else 6,
+                        messages_per_chat=25 if is_first else 12,
+                        analyze=True,
+                        max_age_days=14,
+                        only_changed=not is_first,
+                        redrive_failures=is_first,
+                        live_recent_cutoff_hours=24,
+                        client=client,
+                    )
+                    if res.get("messages_inserted") or res.get("contacts_repaired"):
+                        logger.info(
+                            "OpenWA catch-up sync (%s): %s inserted, %s repaired",
+                            ws["email"],
+                            res.get("messages_inserted", 0),
+                            res.get("contacts_repaired", 0),
+                        )
     except Exception as exc:
         logger.debug("OpenWA catch-up sync cycle skipped: %s", type(exc).__name__)
     return now
@@ -1291,16 +1345,19 @@ async def _maybe_daily_sheet_rollover(last_check_at: float, interval_seconds: fl
         return last_check_at
     try:
         async with pool.connection() as conn:
-            res = await ensure_daily_rollover_if_due(conn)
-            if res.get("rolled_over"):
-                diff = res.get("diff") or {}
-                logger.info(
-                    "Daily Google Sheet verification rollover complete: old=%s (%s leads) -> new=%s (%s leads)",
-                    diff.get("old_date"),
-                    diff.get("old_lead_count", 0),
-                    diff.get("new_date"),
-                    diff.get("new_lead_count", 0),
-                )
+            for ws in await list_workspace_rows(conn):
+                with bind_workspace(ws["email"], ws):
+                    res = await ensure_daily_rollover_if_due(conn)
+                    if res.get("rolled_over"):
+                        diff = res.get("diff") or {}
+                        logger.info(
+                            "Daily Google Sheet verification rollover complete (%s): old=%s (%s leads) -> new=%s (%s leads)",
+                            ws["email"],
+                            diff.get("old_date"),
+                            diff.get("old_lead_count", 0),
+                            diff.get("new_date"),
+                            diff.get("new_lead_count", 0),
+                        )
     except Exception as exc:
         logger.debug("Daily sheet rollover check skipped: %s", type(exc).__name__)
     return now
@@ -1309,23 +1366,28 @@ async def _maybe_daily_sheet_rollover(last_check_at: float, interval_seconds: fl
 async def _maybe_sync_google_sheet(last_sync_at: float) -> float:
     import time
 
-    if not settings.google_sheet_auto_sync_enabled or not settings.google_sheet_id.strip():
-        return last_sync_at
     interval_seconds = float(settings.effective_sheet_sync_interval)
     now = time.monotonic()
     if last_sync_at > 0 and (now - last_sync_at) < interval_seconds:
         return last_sync_at
     try:
         async with pool.connection() as conn:
-            res = await sync_google_sheet_bidirectional(conn, force_push=False, pull_edits=True)
-            if res.get("sheet_edits_applied") or res.get("status") == "synced":
-                logger.info(
-                    "Google Sheet 2-way sync (%s): %s leads, %s messages, %s sheet edits pulled",
-                    res.get("transport"),
-                    res.get("rows_synced", 0),
-                    res.get("messages_synced", 0),
-                    res.get("sheet_edits_applied", 0),
-                )
+            for ws in await list_workspace_rows(conn):
+                with bind_workspace(ws["email"], ws):
+                    if not workspace_setting("google_sheet_auto_sync_enabled", True):
+                        continue
+                    if not str(workspace_setting("google_sheet_id", "") or "").strip():
+                        continue
+                    res = await sync_google_sheet_bidirectional(conn, force_push=False, pull_edits=True)
+                    if res.get("sheet_edits_applied") or res.get("status") == "synced":
+                        logger.info(
+                            "Google Sheet 2-way sync (%s / %s): %s leads, %s messages, %s sheet edits pulled",
+                            ws["email"],
+                            res.get("transport"),
+                            res.get("rows_synced", 0),
+                            res.get("messages_synced", 0),
+                            res.get("sheet_edits_applied", 0),
+                        )
     except Exception as exc:
         logger.debug("Google Sheet sync cycle skipped: %s", type(exc).__name__)
     return now

@@ -233,7 +233,7 @@ with tab_openwa:
             value=default_gw_url,
             placeholder="https://your-openwa-tunnel.trycloudflare.com" if is_cloud_sandbox else "http://localhost:2785",
         )
-        oc3, oc4, oc5 = st.columns(3)
+        oc3, oc4, oc5, oc6 = st.columns(4)
         openwa_route = oc3.selectbox(
             "Webhook Destination",
             options=["n8n", "direct", "none"],
@@ -243,10 +243,18 @@ with tab_openwa:
                 "none": "Credentials Only",
             }[x],
         )
-        openwa_session_name = oc4.text_input("Session Name", value="smartlead")
-        openwa_n8n_url = oc5.text_input("n8n Internal Webhook Base", value="http://host.docker.internal:5678")
+        openwa_session_name = oc4.text_input(
+            "Session Name",
+            value=agent.get("openwa_session_id") or "smartlead",
+        )
+        openwa_biz_num = oc5.text_input(
+            "User WhatsApp Number",
+            value=agent.get("wa_business_number") or "",
+            placeholder="+9198XXXXXXXX",
+        )
+        openwa_n8n_url = oc6.text_input("n8n Internal Webhook Base", value="http://host.docker.internal:5678")
 
-        if st.form_submit_button("⚡ Connect / Start OpenWA Session & Wire n8n", type="primary"):
+        if st.form_submit_button("⚡ Connect / Start OpenWA Session & Save Number", type="primary"):
             if not openwa_api_key.strip() and not owa_configured:
                 st.error(
                     "Enter your `OpenWA X-API-Key` and Gateway URL first (or connect your Live Localhost Backend Bridge above)."
@@ -264,12 +272,14 @@ with tab_openwa:
                             "openwa_base_url": openwa_base_url.strip() or "http://localhost:2785",
                             "openwa_session_id": (owa_state.get("session_id") or "").strip(),
                             "session_name": openwa_session_name.strip() or "smartlead",
+                            "wa_business_number": openwa_biz_num.strip(),
                             "webhook_route": openwa_route,
                             "n8n_base_url": openwa_n8n_url.strip() or "http://host.docker.internal:5678",
                         },
                     )
+                    st.cache_data.clear()
                     st.session_state["connect_flash"] = (
-                        f"OpenWA session `{res.get('session_id')}` status: `{res.get('session_status')}`. "
+                        f"Saved for active user! OpenWA session `{res.get('session_id')}` status: `{res.get('session_status')}`. "
                         + (res.get("next_step") or "")
                     )
                     st.rerun()

@@ -26,14 +26,43 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS contacts (
     id                 TEXT PRIMARY KEY DEFAULT {_UUID_DEFAULT},
-    phone              TEXT NOT NULL UNIQUE,
+    workspace_email    TEXT NOT NULL DEFAULT 'owner@omission.in',
+    phone              TEXT NOT NULL,
     name               TEXT,
     opted_out          INTEGER NOT NULL DEFAULT 0,
     opted_in_marketing INTEGER NOT NULL DEFAULT 0,
     bot_paused_until   TEXT,
     last_inbound_at    TEXT,
     created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (workspace_email, phone)
+);
+
+CREATE TABLE IF NOT EXISTS user_workspaces (
+    email                              TEXT PRIMARY KEY,
+    display_name                       TEXT NOT NULL DEFAULT '',
+    password_hash                      TEXT NOT NULL DEFAULT '',
+    role                               TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('owner', 'user')),
+    wa_business_number                 TEXT NOT NULL DEFAULT '',
+    whatsapp_provider                  TEXT NOT NULL DEFAULT 'auto',
+    openwa_session_id                  TEXT NOT NULL DEFAULT '',
+    openwa_base_url                    TEXT NOT NULL DEFAULT '',
+    openwa_api_key                     TEXT NOT NULL DEFAULT '',
+    google_sheet_id                    TEXT NOT NULL DEFAULT '',
+    google_sheet_url                   TEXT NOT NULL DEFAULT '',
+    google_sheet_tab                   TEXT NOT NULL DEFAULT 'WhatsAppLeads',
+    google_sheet_messages_tab          TEXT NOT NULL DEFAULT 'WhatsAppMessages',
+    google_sheet_analytics_tab         TEXT NOT NULL DEFAULT 'AnalyticsSummary',
+    google_sheet_old_tab               TEXT NOT NULL DEFAULT 'OldSheetSnapshot',
+    google_sheet_verification_tab      TEXT NOT NULL DEFAULT 'VerificationHistory',
+    google_apps_script_url             TEXT NOT NULL DEFAULT '',
+    google_apps_script_secret          TEXT NOT NULL DEFAULT '',
+    google_sheet_auto_sync_enabled     INTEGER NOT NULL DEFAULT 1,
+    google_sheet_sync_interval_seconds INTEGER NOT NULL DEFAULT 15,
+    dashboard_refresh_seconds          INTEGER NOT NULL DEFAULT 2,
+    is_active                          INTEGER NOT NULL DEFAULT 1,
+    created_at                         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at                         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -210,7 +239,15 @@ CREATE TABLE IF NOT EXISTS excel_message_sync (
 """
 
 _CAST_RE = re.compile(r"::(?:jsonb|vector|uuid\[\]|uuid|int|text)", re.IGNORECASE)
-_BOOL_COLS = {"opted_out", "opted_in_marketing", "approved", "needs_human", "has_embedding"}
+_BOOL_COLS = {
+    "opted_out",
+    "opted_in_marketing",
+    "approved",
+    "needs_human",
+    "has_embedding",
+    "is_active",
+    "google_sheet_auto_sync_enabled",
+}
 _JSON_LIST_COLS = {"keywords", "used_fact_ids"}
 _JSON_DICT_COLS = {"value", "raw", "payload"}
 
@@ -525,9 +562,57 @@ def _seed_sqlite_if_empty(conn: sqlite3.Connection) -> None:
 
 def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
     """Safely upgrade pre-existing smartlead_local.db files with new columns & multi-order leads."""
+    contact_cols = {row[1] for row in conn.execute("PRAGMA table_info(contacts)").fetchall()}
     lead_cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
     ta_cols = {row[1] for row in conn.execute("PRAGMA table_info(text_analyses)").fetchall()}
     msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+
+    if "workspace_email" not in contact_cols:
+        conn.execute("ALTER TABLE contacts ADD COLUMN workspace_email TEXT NOT NULL DEFAULT 'owner@omission.in'")
+    if "opted_in_marketing" not in contact_cols:
+        conn.execute("ALTER TABLE contacts ADD COLUMN opted_in_marketing INTEGER NOT NULL DEFAULT 0")
+
+    c_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='contacts'").fetchone()
+    c_ddl_norm = re.sub(r"\s+", " ", str((c_ddl_row[0] if c_ddl_row else "") or "").lower())
+    if "unique (workspace_email, phone)" not in c_ddl_norm and "unique(workspace_email, phone)" not in c_ddl_norm:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute(
+                f"""
+                CREATE TABLE contacts_v2 (
+                    id                 TEXT PRIMARY KEY DEFAULT {_UUID_DEFAULT},
+                    workspace_email    TEXT NOT NULL DEFAULT 'owner@omission.in',
+                    phone              TEXT NOT NULL,
+                    name               TEXT,
+                    opted_out          INTEGER NOT NULL DEFAULT 0,
+                    opted_in_marketing INTEGER NOT NULL DEFAULT 0,
+                    bot_paused_until   TEXT,
+                    last_inbound_at    TEXT,
+                    created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    UNIQUE (workspace_email, phone)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO contacts_v2 (
+                    id, workspace_email, phone, name, opted_out, opted_in_marketing,
+                    bot_paused_until, last_inbound_at, created_at, updated_at
+                )
+                SELECT
+                    id, COALESCE(NULLIF(workspace_email, ''), 'owner@omission.in'), phone, name,
+                    opted_out, opted_in_marketing, bot_paused_until, last_inbound_at, created_at, updated_at
+                FROM contacts
+                """
+            )
+            conn.execute("DROP TABLE contacts")
+            conn.execute("ALTER TABLE contacts_v2 RENAME TO contacts")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_contacts_workspace_phone ON contacts (workspace_email, phone)")
     if "urgency" not in lead_cols:
         conn.execute("ALTER TABLE leads ADD COLUMN urgency TEXT")
     if "insight_summary" not in lead_cols:
@@ -595,8 +680,14 @@ def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
                 )
                 """
             )
+            cur_lead_cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
+
+            def _lc(name: str, fallback_sql: str = "NULL") -> str:
+                return name if name in cur_lead_cols else fallback_sql
+
+            now_expr = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
             conn.execute(
-                """
+                f"""
                 INSERT INTO leads_v2 (
                     id, contact_id, order_number, order_key, order_label, source, score, stage,
                     product_interest, service_needed, client_name, sender_name, quantity,
@@ -607,14 +698,24 @@ def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
                     last_synced_at, created_at, updated_at
                 )
                 SELECT
-                    id, contact_id, COALESCE(order_number, 1), COALESCE(NULLIF(order_key, ''), 'order-1'),
-                    order_label, source, score, stage,
-                    product_interest, service_needed, client_name, sender_name, quantity,
-                    order_size, rate, quality, target_date, delivery_through,
-                    latest_intent, latest_sentiment, keywords, message_count,
-                    inbound_count, outbound_count, last_interaction_at, followup_status,
-                    followup_plan, notes, urgency, insight_summary, next_followup_at,
-                    last_synced_at, created_at, updated_at
+                    id, contact_id,
+                    COALESCE({_lc('order_number', '1')}, 1),
+                    COALESCE(NULLIF({_lc('order_key', "'order-1'")}, ''), 'order-1'),
+                    {_lc('order_label')},
+                    {_lc('source', "'whatsapp'")},
+                    {_lc('score', "'Warm'")},
+                    {_lc('stage', "'Interested'")},
+                    {_lc('product_interest')}, {_lc('service_needed')}, {_lc('client_name')},
+                    {_lc('sender_name')}, {_lc('quantity')},
+                    {_lc('order_size')}, {_lc('rate')}, {_lc('quality')},
+                    {_lc('target_date')}, {_lc('delivery_through')},
+                    {_lc('latest_intent')}, {_lc('latest_sentiment', "'neutral'")},
+                    {_lc('keywords', "'[]'")}, {_lc('message_count', '0')},
+                    {_lc('inbound_count', '0')}, {_lc('outbound_count', '0')},
+                    {_lc('last_interaction_at')}, {_lc('followup_status', "'pending'")},
+                    {_lc('followup_plan', "'Long-Term Nurturing'")}, {_lc('notes')},
+                    {_lc('urgency')}, {_lc('insight_summary')}, {_lc('next_followup_at')},
+                    {_lc('last_synced_at')}, {_lc('created_at', now_expr)}, {_lc('updated_at', now_expr)}
                 FROM leads
                 """
             )

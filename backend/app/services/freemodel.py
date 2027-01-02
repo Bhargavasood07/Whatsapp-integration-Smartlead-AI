@@ -278,17 +278,19 @@ async def execute_inbound_workflow(
 
     async with conn.cursor() as cur:
         # n19 step 1: upsert contact
+        from app.services.workspaces import current_workspace_email
+
         await cur.execute(
             """
-            INSERT INTO contacts (phone, name, last_inbound_at)
-            VALUES (%s, %s, NOW())
-            ON CONFLICT (phone) DO UPDATE SET
+            INSERT INTO contacts (workspace_email, phone, name, last_inbound_at)
+            VALUES (%s, %s, %s, NOW())
+            ON CONFLICT (workspace_email, phone) DO UPDATE SET
                 name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
                 last_inbound_at = GREATEST(COALESCE(contacts.last_inbound_at, NOW()), NOW()),
                 updated_at = NOW()
             RETURNING id
             """,
-            (clean_phone, clean_name),
+            (current_workspace_email(), clean_phone, clean_name),
         )
         contact_id = str((await cur.fetchone())["id"])
 

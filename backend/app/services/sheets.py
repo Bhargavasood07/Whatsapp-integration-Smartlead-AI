@@ -21,6 +21,11 @@ from app.config import settings
 from app.services.lead_extractor import extract_lead_order_fields
 from app.services.order_router import build_order_label, pick_order_target, upsert_contact_order_lead
 from app.services.scoring import followup_plan_for
+from app.services.workspaces import (
+    current_workspace_email,
+    scoped_setting_key,
+    workspace_setting,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,37 +161,40 @@ def _service_account_info() -> dict[str, Any] | None:
 
 def get_sheets_transport_info() -> dict[str, Any]:
     """Describe active runtime transport for autonomous Google Sheet sync."""
-    sheet_id = extract_google_sheet_id(settings.google_sheet_id)
+    raw_sheet_id = str(workspace_setting("google_sheet_id", "") or "")
+    sheet_id = extract_google_sheet_id(raw_sheet_id)
     sa_path = _service_account_path()
     sa_info = _service_account_info()
     sa_configured = bool(sa_info) or sa_path.exists()
     sa_email = str((sa_info or {}).get("client_email") or "")
+    gas_url = str(workspace_setting("google_apps_script_url", "") or "").strip()
 
     if not sheet_id:
         transport = "unconfigured"
     elif sa_configured:
         transport = "service_account"
-    elif settings.google_apps_script_url.strip():
+    elif gas_url:
         transport = "apps_script"
     else:
         transport = "needs_runtime_bridge"
 
     return {
+        "workspace_email": current_workspace_email(),
         "google_sheet_id": sheet_id,
         "google_sheet_url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid=0#gid=0" if sheet_id else "",
-        "lead_tab": settings.google_sheet_tab or "WhatsAppLeads",
-        "messages_tab": settings.google_sheet_messages_tab or "WhatsAppMessages",
-        "analytics_tab": settings.google_sheet_analytics_tab or "AnalyticsSummary",
-        "old_tab": settings.google_sheet_old_tab or "OldSheetSnapshot",
-        "verification_tab": settings.google_sheet_verification_tab or "VerificationHistory",
+        "lead_tab": str(workspace_setting("google_sheet_tab", "WhatsAppLeads") or "WhatsAppLeads"),
+        "messages_tab": str(workspace_setting("google_sheet_messages_tab", "WhatsAppMessages") or "WhatsAppMessages"),
+        "analytics_tab": str(workspace_setting("google_sheet_analytics_tab", "AnalyticsSummary") or "AnalyticsSummary"),
+        "old_tab": str(workspace_setting("google_sheet_old_tab", "OldSheetSnapshot") or "OldSheetSnapshot"),
+        "verification_tab": str(workspace_setting("google_sheet_verification_tab", "VerificationHistory") or "VerificationHistory"),
         "transport": transport,
         "service_account_configured": sa_configured,
         "service_account_path": str(sa_path),
         "service_account_email": sa_email,
-        "apps_script_configured": bool(settings.google_apps_script_url.strip()),
-        "auto_sync_enabled": bool(settings.google_sheet_auto_sync_enabled),
-        "sync_interval_seconds": settings.effective_sheet_sync_interval,
-        "dashboard_refresh_seconds": settings.effective_dashboard_refresh_seconds,
+        "apps_script_configured": bool(gas_url),
+        "auto_sync_enabled": bool(workspace_setting("google_sheet_auto_sync_enabled", True)),
+        "sync_interval_seconds": max(5, min(30, int(workspace_setting("google_sheet_sync_interval_seconds", 15) or 15))),
+        "dashboard_refresh_seconds": max(2, min(30, int(workspace_setting("dashboard_refresh_seconds", 2) or 2))),
         "excel_sync_enabled": bool(settings.excel_sync_enabled),
     }
 
@@ -401,12 +409,12 @@ async def record_analysis_metrics(
         "message_preview": (message_preview or "")[:140],
         "source": source,
     }
-    await _set_setting_json(conn, "last_analysis_metrics", payload)
+    await _set_setting_json(conn, scoped_setting_key("last_analysis_metrics"), payload)
     return payload
 
 
 async def get_last_analysis_metrics(conn: Any) -> dict[str, Any]:
-    return await _get_setting_json(conn, "last_analysis_metrics")
+    return await _get_setting_json(conn, scoped_setting_key("last_analysis_metrics"))
 
 
 async def fast_inline_ingest_message(
@@ -545,8 +553,12 @@ async def _set_setting_json(conn: Any, key: str, payload: dict[str, Any]) -> Non
         )
 
 
-async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+async def fetch_db_leads_and_messages(
+    conn: Any,
+    workspace_email: str | None = None,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Query DB leads and messages formatted for Google Sheet storage & dashboard analytics."""
+    ws = (workspace_email or current_workspace_email()).strip().lower()
     async with conn.cursor() as cur:
         await cur.execute(
             """
@@ -566,12 +578,14 @@ async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], 
                 ) AS last_message_body
             FROM leads l
             JOIN contacts c ON c.id = l.contact_id
+            WHERE c.workspace_email = %s
             ORDER BY
                 CASE l.score WHEN 'Hot' THEN 1 WHEN 'Warm' THEN 2 ELSE 3 END,
                 COALESCE(l.last_interaction_at, l.updated_at) DESC,
                 COALESCE(l.order_number, 1) DESC
             LIMIT 1000
-            """
+            """,
+            (ws,),
         )
         raw_leads = await cur.fetchall()
 
@@ -592,9 +606,11 @@ async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], 
                 ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
                 LIMIT 1
             )
+            WHERE c.workspace_email = %s
             ORDER BY m.sent_at DESC
             LIMIT 1000
-            """
+            """,
+            (ws,),
         )
         raw_msgs = await cur.fetchall()
 
@@ -615,10 +631,12 @@ async def apply_sheet_edits_to_db(
     conn: Any,
     sheet_rows: list[dict[str, Any]],
     baseline_by_phone: dict[str, dict[str, str]] | None = None,
+    workspace_email: str | None = None,
 ) -> int:
     """Apply manual edits (or new rows) from Google Sheet back into SmartLead DB."""
     if not sheet_rows:
         return 0
+    ws = (workspace_email or current_workspace_email()).strip().lower()
     baseline = baseline_by_phone or {}
     applied = 0
 
@@ -635,9 +653,9 @@ async def apply_sheet_edits_to_db(
                     """
                     SELECT l.*, c.phone, c.name AS contact_name
                     FROM leads l JOIN contacts c ON c.id = l.contact_id
-                    WHERE l.id = %s
+                    WHERE l.id = %s AND c.workspace_email = %s
                     """,
-                    (lead_id,),
+                    (lead_id, ws),
                 )
                 db_lead = await cur.fetchone()
             if not db_lead and phone:
@@ -645,10 +663,10 @@ async def apply_sheet_edits_to_db(
                     """
                     SELECT l.*, c.phone, c.name AS contact_name
                     FROM leads l JOIN contacts c ON c.id = l.contact_id
-                    WHERE c.phone = %s
+                    WHERE c.phone = %s AND c.workspace_email = %s
                     ORDER BY COALESCE(l.order_number, 1) DESC
                     """,
-                    (phone,),
+                    (phone, ws),
                 )
                 phone_rows = await cur.fetchall()
                 if phone_rows:
@@ -877,12 +895,13 @@ def _sa_write_all_sync(
 
 
 async def _apps_script_read_leads(lead_tab: str) -> list[dict[str, str]]:
-    url = settings.google_apps_script_url.strip()
+    url = str(workspace_setting("google_apps_script_url", "") or "").strip()
     if not url:
         return []
+    gas_secret = str(workspace_setting("google_apps_script_secret", "") or "").strip()
     params = {"action": "read_leads", "tab": lead_tab}
-    if settings.google_apps_script_secret.strip():
-        params["secret"] = settings.google_apps_script_secret.strip()
+    if gas_secret:
+        params["secret"] = gas_secret
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
         resp = await client.get(url, params=params)
         resp.raise_for_status()
@@ -906,10 +925,11 @@ async def _apps_script_push_all(
     verification_headers: list[str] | None = None,
     verification_rows: list[list[str]] | None = None,
 ) -> dict[str, Any]:
-    url = settings.google_apps_script_url.strip()
+    url = str(workspace_setting("google_apps_script_url", "") or "").strip()
+    gas_secret = str(workspace_setting("google_apps_script_secret", "") or "").strip()
     payload: dict[str, Any] = {
         "action": "sync_all",
-        "secret": settings.google_apps_script_secret.strip(),
+        "secret": gas_secret,
         "leads_tab": lead_tab,
         "messages_tab": messages_tab,
         "analytics_tab": analytics_tab,
@@ -948,17 +968,21 @@ _SEED_PHONES = frozenset(
 )
 
 
-async def _is_seed_only_db(conn: Any) -> bool:
+async def _is_seed_only_db(conn: Any, workspace_email: str | None = None) -> bool:
     """True only when DB has untouched local preview data and zero live messages."""
+    ws = (workspace_email or current_workspace_email()).strip().lower()
     try:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT COUNT(*) AS cnt FROM messages
-                WHERE wamid IS NOT NULL
-                  AND wamid NOT LIKE 'local_%'
-                  AND wamid NOT LIKE 'demo_%'
-                """
+                SELECT COUNT(*) AS cnt FROM messages m
+                JOIN contacts c ON c.id = m.contact_id
+                WHERE c.workspace_email = %s
+                  AND m.wamid IS NOT NULL
+                  AND m.wamid NOT LIKE 'local_%'
+                  AND m.wamid NOT LIKE 'demo_%'
+                """,
+                (ws,),
             )
             row = await cur.fetchone()
             return int((row or {}).get("cnt") or 0) == 0
@@ -966,9 +990,10 @@ async def _is_seed_only_db(conn: Any) -> bool:
         return False
 
 
-async def _hydrate_db_from_sheet_rows(conn: Any, remote_rows: list[dict[str, Any]]) -> int:
+async def _hydrate_db_from_sheet_rows(conn: Any, remote_rows: list[dict[str, Any]], workspace_email: str | None = None) -> int:
     """Populate fresh Cloud/ephemeral DB from existing live Google Sheet rows instead of overwriting them."""
-    if not remote_rows or not await _is_seed_only_db(conn):
+    ws = (workspace_email or current_workspace_email()).strip().lower()
+    if not remote_rows or not await _is_seed_only_db(conn, ws):
         return 0
     non_seed = [
         r for r in remote_rows
@@ -1059,8 +1084,137 @@ async def _hydrate_db_from_sheet_rows(conn: Any, remote_rows: list[dict[str, Any
         if stale_seed_phones:
             async with conn.cursor() as cur:
                 for sp in stale_seed_phones:
-                    await cur.execute("DELETE FROM contacts WHERE phone = %s", (sp,))
+                    await cur.execute("DELETE FROM contacts WHERE phone = %s AND workspace_email = %s", (sp, ws))
     return imported
+
+
+def create_new_google_spreadsheet_sync(
+    title: str,
+    *,
+    lead_tab: str = "WhatsAppLeads",
+    messages_tab: str = "WhatsAppMessages",
+    analytics_tab: str = "AnalyticsSummary",
+    old_tab: str = "OldSheetSnapshot",
+    verification_tab: str = "VerificationHistory",
+    owner_wa_number: str = "",
+    owner_email: str = "",
+) -> dict[str, Any]:
+    """Create a brand-new Google Spreadsheet via configured Service Account & seed headers."""
+    sa_info = _service_account_info()
+    if not sa_info:
+        raise RuntimeError(
+            "Google Service Account JSON is not configured; paste a new Google Sheet URL or download the starter workbook instead."
+        )
+    service = _sa_client()
+    tab_titles = [lead_tab, messages_tab, analytics_tab, old_tab, verification_tab]
+    created = (
+        service.spreadsheets()
+        .create(
+            body={
+                "properties": {"title": title},
+                "sheets": [{"properties": {"title": t}} for t in tab_titles],
+            }
+        )
+        .execute()
+    )
+    sheet_id = str(created.get("spreadsheetId") or "").strip()
+    if not sheet_id:
+        raise RuntimeError("Google Sheets API did not return a spreadsheetId.")
+    _sa_write_all_sync(
+        sheet_id,
+        lead_tab,
+        messages_tab,
+        analytics_tab,
+        [list(SHEET_LEAD_HEADERS)],
+        [list(SHEET_MESSAGE_HEADERS)],
+        [list(SHEET_ANALYTICS_HEADERS)] + build_analytics_matrix([], 0, synced_at_str="Initialized"),
+        extra_tabs=[
+            (old_tab, [list(SHEET_LEAD_HEADERS)]),
+            (
+                verification_tab,
+                [
+                    [
+                        "Verification Date (IST)",
+                        "Old Snapshot Date",
+                        "New Snapshot Date",
+                        "Old Leads",
+                        "New Leads",
+                        "Added Leads",
+                        "Changed Leads",
+                        "Old Messages",
+                        "New Messages",
+                        "Added Messages",
+                        "Old SHA-256",
+                        "New SHA-256",
+                        "Status",
+                        "Verified At",
+                    ]
+                ],
+            ),
+        ],
+    )
+    return {
+        "created_remote": True,
+        "google_sheet_id": sheet_id,
+        "google_sheet_url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid=0#gid=0",
+        "owner_wa_number": owner_wa_number,
+        "owner_email": owner_email,
+    }
+
+
+def build_starter_workbook_bytes(
+    *,
+    user_email: str,
+    wa_business_number: str = "",
+    lead_tab: str = "WhatsAppLeads",
+    messages_tab: str = "WhatsAppMessages",
+    analytics_tab: str = "AnalyticsSummary",
+    old_tab: str = "OldSheetSnapshot",
+    verification_tab: str = "VerificationHistory",
+) -> bytes:
+    """Build a per-user 5-tab starter `.xlsx` workbook ready to import into a new Google Sheet."""
+    import io
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws_leads = wb.active
+    ws_leads.title = lead_tab[:31]
+    ws_leads.append(list(SHEET_LEAD_HEADERS))
+
+    ws_msgs = wb.create_sheet(messages_tab[:31])
+    ws_msgs.append(list(SHEET_MESSAGE_HEADERS))
+
+    ws_ana = wb.create_sheet(analytics_tab[:31])
+    ws_ana.append(list(SHEET_ANALYTICS_HEADERS))
+    for row in build_analytics_matrix([], 0, synced_at_str=f"Workspace {user_email} ({wa_business_number or 'Pending WA'})"):
+        ws_ana.append(row)
+
+    ws_old = wb.create_sheet(old_tab[:31])
+    ws_old.append(list(SHEET_LEAD_HEADERS))
+
+    ws_ver = wb.create_sheet(verification_tab[:31])
+    ws_ver.append(
+        [
+            "Verification Date (IST)",
+            "Old Snapshot Date",
+            "New Snapshot Date",
+            "Old Leads",
+            "New Leads",
+            "Added Leads",
+            "Changed Leads",
+            "Old Messages",
+            "New Messages",
+            "Added Messages",
+            "Old SHA-256",
+            "New SHA-256",
+            "Status",
+            "Verified At",
+        ]
+    )
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 async def sync_google_sheet_bidirectional(
@@ -1071,29 +1225,33 @@ async def sync_google_sheet_bidirectional(
 ) -> dict[str, Any]:
     """Perform 2-way sync between SmartLead DB and Google Sheet (`WhatsAppLeads` + `WhatsAppMessages` + `AnalyticsSummary`)."""
     async with _SHEET_SYNC_LOCK:
+        ws = current_workspace_email()
         info = get_sheets_transport_info()
         sheet_id = info["google_sheet_id"]
         transport = info["transport"]
         lead_tab = info["lead_tab"]
         messages_tab = info["messages_tab"]
         analytics_tab = info["analytics_tab"]
-        prev_state = await _get_setting_json(conn, "google_sheet_sync_state")
-        baseline_map = await _get_setting_json(conn, "google_sheet_last_snapshot")
+        sync_key = scoped_setting_key("google_sheet_sync_state", ws)
+        snap_key = scoped_setting_key("google_sheet_last_snapshot", ws)
+        ver_key = scoped_setting_key("daily_sheet_verification", ws)
+        prev_state = await _get_setting_json(conn, sync_key)
+        baseline_map = await _get_setting_json(conn, snap_key)
 
         edits_applied = 0
         pull_error = ""
 
         # Step 1: Pull manual edits from Google Sheet -> DB (hydrating fresh Cloud DB first if needed)
-        if (pull_edits or await _is_seed_only_db(conn)) and sheet_id and transport in ("service_account", "apps_script"):
+        if (pull_edits or await _is_seed_only_db(conn, ws)) and sheet_id and transport in ("service_account", "apps_script"):
             try:
                 if transport == "service_account":
                     remote_rows = await asyncio.to_thread(_sa_read_leads_sync, sheet_id, lead_tab)
                 else:
                     remote_rows = await _apps_script_read_leads(lead_tab)
                 if remote_rows:
-                    hydrated = await _hydrate_db_from_sheet_rows(conn, remote_rows)
+                    hydrated = await _hydrate_db_from_sheet_rows(conn, remote_rows, ws)
                     edits_applied = hydrated + (
-                        await apply_sheet_edits_to_db(conn, remote_rows, baseline_map)
+                        await apply_sheet_edits_to_db(conn, remote_rows, baseline_map, workspace_email=ws)
                         if pull_edits and not hydrated
                         else 0
                     )
@@ -1102,7 +1260,7 @@ async def sync_google_sheet_bidirectional(
                 logger.warning("Google Sheet pull step skipped: %s", pull_error)
 
         # Step 2: Query canonical DB state & hash for push deduplication
-        lead_dicts, msg_dicts = await fetch_db_leads_and_messages(conn)
+        lead_dicts, msg_dicts = await fetch_db_leads_and_messages(conn, workspace_email=ws)
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         lead_rows = [[r.get(h, "") for h in SHEET_LEAD_HEADERS] for r in lead_dicts]
@@ -1116,9 +1274,9 @@ async def sync_google_sheet_bidirectional(
         old_lead_rows_payload: list[list[str]] | None = None
         verification_rows_payload: list[list[str]] | None = None
         verification_headers_list: list[str] | None = None
-        old_tab = settings.google_sheet_old_tab or "OldSheetSnapshot"
-        ver_tab = settings.google_sheet_verification_tab or "VerificationHistory"
-        ver_state = await _get_setting_json(conn, "daily_sheet_verification")
+        old_tab = info.get("old_tab") or "OldSheetSnapshot"
+        ver_tab = info.get("verification_tab") or "VerificationHistory"
+        ver_state = await _get_setting_json(conn, ver_key)
         if ver_state.get("old_snapshot") or ver_state.get("history"):
             from app.services.sheet_verification import (
                 SHEET_VERIFICATION_HEADERS,
@@ -1208,7 +1366,13 @@ async def sync_google_sheet_bidirectional(
                 sync_status = "synced"
                 push_error = pull_error
                 async with conn.cursor() as cur:
-                    await cur.execute("UPDATE leads SET last_synced_at = NOW()")
+                    await cur.execute(
+                        """
+                        UPDATE leads SET last_synced_at = NOW()
+                        WHERE contact_id IN (SELECT id FROM contacts WHERE workspace_email = %s)
+                        """,
+                        (ws,),
+                    )
             except Exception as exc:
                 sync_status = "error"
                 push_error = str(exc)[:500]
@@ -1222,6 +1386,7 @@ async def sync_google_sheet_bidirectional(
             if r.get("Phone Number") or r.get("Lead ID")
         }
         new_state = {
+            "workspace_email": ws,
             "status": sync_status,
             "transport": transport,
             "google_sheet_id": sheet_id,
@@ -1237,8 +1402,8 @@ async def sync_google_sheet_bidirectional(
             "payload_hash": stable_fingerprint if sync_status in ("synced", "cached") else prev_state.get("payload_hash"),
             "last_error": push_error or None,
         }
-        await _set_setting_json(conn, "google_sheet_last_snapshot", new_baseline)
-        await _set_setting_json(conn, "google_sheet_sync_state", new_state)
+        await _set_setting_json(conn, snap_key, new_baseline)
+        await _set_setting_json(conn, sync_key, new_state)
         await conn.commit()
 
         analysis = analyze_lead_dicts(lead_dicts, msg_dicts, sync_state=new_state)

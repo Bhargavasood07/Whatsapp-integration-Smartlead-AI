@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
@@ -17,12 +17,24 @@ from app.api import (
     leads,
     sheets,
     webhooks,
+    workspaces,
 )
+from app.auth import _decode_local_token
 from app.config import settings
 from app.db import pool
 from app.logging_utils import configure_logging
 from app.services.runtime_mode import default_mode_from_env, get_runtime_mode
 from app.services.sheets import get_last_analysis_metrics
+from app.services.workspaces import (
+    bind_workspace,
+    current_workspace_email,
+    extract_sheet_id,
+    get_workspace,
+    normalize_email,
+    primary_owner_email,
+    sheet_url_for_id,
+    workspace_setting,
+)
 
 
 @asynccontextmanager
@@ -33,6 +45,7 @@ async def lifespan(_: FastAPI):
     if os.getenv("SMARTLEAD_ENABLE_INAPP_SYNC", "").lower() in ("1", "true", "yes"):
         from app.services.sheet_verification import ensure_daily_rollover_if_due
         from app.services.sheets import sync_google_sheet_bidirectional
+        from app.services.workspaces import list_workspace_rows, workspace_setting
 
         async def _inapp_sync_loop() -> None:
             await asyncio.sleep(1.5)
@@ -40,9 +53,11 @@ async def lifespan(_: FastAPI):
                 try:
                     if pool.is_open:
                         async with pool.connection() as conn:
-                            await ensure_daily_rollover_if_due(conn)
-                            if settings.google_sheet_auto_sync_enabled and settings.google_sheet_id.strip():
-                                await sync_google_sheet_bidirectional(conn, force_push=False, pull_edits=True)
+                            for ws in await list_workspace_rows(conn):
+                                with bind_workspace(ws["email"], ws):
+                                    await ensure_daily_rollover_if_due(conn)
+                                    if workspace_setting("google_sheet_auto_sync_enabled", True) and str(workspace_setting("google_sheet_id", "") or "").strip():
+                                        await sync_google_sheet_bidirectional(conn, force_push=False, pull_edits=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -78,8 +93,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def _bind_request_workspace(request: Request, call_next):
+    target_email = primary_owner_email()
+    ws_row = None
+    auth_hdr = request.headers.get("authorization") or ""
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr.split(" ", 1)[1].strip()
+        payload = _decode_local_token(tok)
+        if payload and payload.get("sub"):
+            target_email = normalize_email(payload["sub"]) or target_email
+    if pool.is_open:
+        try:
+            async with pool.connection() as conn:
+                ws_row = await get_workspace(conn, target_email)
+        except Exception:
+            ws_row = None
+    with bind_workspace(target_email, ws_row):
+        return await call_next(request)
+
+
 app.include_router(webhooks.router)
 app.include_router(auth.router)
+app.include_router(workspaces.router)
 app.include_router(analytics.router)
 app.include_router(automation.router)
 app.include_router(chats.router)
@@ -106,27 +143,35 @@ async def health() -> dict:
             db_status = "ok"
         except Exception:
             db_status = "error"
+    sheet_id = extract_sheet_id(str(workspace_setting("google_sheet_id", "") or ""))
+    wa_num = str(workspace_setting("wa_business_number", "") or "")
+    ws_email = current_workspace_email()
+    sheet_auto = bool(workspace_setting("google_sheet_auto_sync_enabled", True))
+    sheet_int = max(5, min(30, int(workspace_setting("google_sheet_sync_interval_seconds", 15) or 15)))
+    dash_int = max(2, min(30, int(workspace_setting("dashboard_refresh_seconds", 2) or 2)))
     return {
         "status": "ok" if db_status in ("ok", "unconfigured") else "degraded",
         "db": db_status,
         "db_backend": pool.dialect if pool.is_open else "none",
+        "workspace_email": ws_email,
+        "wa_business_number": wa_num,
         "mode": mode,
         "observe_only_mode": observe_only,
         "auto_send_enabled": auto_send,
         "local_demo_mode": settings.local_demo_mode,
         "supabase_auth_enabled": settings.supabase_auth_enabled,
-        "google_sheet_configured": bool(settings.google_sheet_id.strip()),
-        "google_sheet_id": settings.google_sheet_id.strip(),
-        "google_sheet_url": settings.google_sheet_url,
-        "google_sheet_auto_sync_enabled": bool(settings.google_sheet_auto_sync_enabled),
-        "google_sheet_sync_interval_seconds": settings.effective_sheet_sync_interval,
-        "dashboard_refresh_seconds": settings.effective_dashboard_refresh_seconds,
+        "google_sheet_configured": bool(sheet_id),
+        "google_sheet_id": sheet_id,
+        "google_sheet_url": sheet_url_for_id(sheet_id),
+        "google_sheet_auto_sync_enabled": sheet_auto,
+        "google_sheet_sync_interval_seconds": sheet_int,
+        "dashboard_refresh_seconds": dash_int,
         "analysis_debounce_seconds": settings.analysis_debounce_seconds,
         "last_analysis_metrics": last_analysis,
         "excel_sync_enabled": bool(settings.excel_sync_enabled),
         "excel_configured": settings.excel_configured,
         "whatsapp_provider": settings.active_whatsapp_provider,
-        "openwa_configured": bool(settings.openwa_api_key),
+        "openwa_configured": bool(workspace_setting("openwa_api_key", "")),
         "whapi_configured": bool(settings.whapi_api_token),
         "model": settings.gemini_model,
     }

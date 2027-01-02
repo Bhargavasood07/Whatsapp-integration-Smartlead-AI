@@ -493,6 +493,7 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
             else f"⏱️ UI Auto-Refresh ({dash_sec}s)"
         )
 
+        wa_num = esc(str((health or {}).get("wa_business_number") or "Not Set"))
         st.markdown(
             clean_html(
                 f"""
@@ -501,6 +502,7 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
                     <div class="brand-sub">SmartLead · WhatsApp AI</div>
                     <div class="status-pill"><span class="status-dot"></span>{esc(mode_text)}</div>
                     <div style="font-size:0.72rem;color:#94A3B8;margin-top:6px;">● {esc(db_text)}</div>
+                    <div style="font-size:0.72rem;color:#38BDF8;margin-top:3px;">📱 WA: {wa_num}</div>
                     <div style="font-size:0.71rem;color:#34D399;margin-top:3px;">{esc(sheet_line)}</div>
                 </div>
                 """
@@ -514,6 +516,31 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
         if st.session_state.get("token"):
             owner = esc(st.session_state.get("owner_email", "owner"))
             st.caption(f"Signed in: `{owner}`")
+            try:
+                ws_list = (api_client.get("/workspaces").get("items") or []) if hasattr(api_client, "get") else []
+            except Exception:
+                ws_list = []
+            if len(ws_list) > 1:
+                ws_emails = [str(w.get("email") or "") for w in ws_list if w.get("email")]
+                cur_ws = str((health or {}).get("workspace_email") or st.session_state.get("owner_email") or "").strip().lower()
+                default_idx = ws_emails.index(cur_ws) if cur_ws in ws_emails else 0
+                ws_labels = {
+                    str(w.get("email") or ""): f"{w.get('display_name') or w.get('email')} ({w.get('wa_business_number') or 'No WA'})"
+                    for w in ws_list
+                }
+                picked_ws = st.selectbox(
+                    "Active User Workspace",
+                    options=ws_emails,
+                    index=default_idx,
+                    format_func=lambda e: ws_labels.get(e, e),
+                    key="sb_active_workspace_pick",
+                )
+                if picked_ws != cur_ws and st.button("🔁 Switch User & Load Sheet", key="sb_switch_ws_btn", width="stretch"):
+                    try:
+                        api_client.switch_workspace(picked_ws)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Switch failed: {exc}")
             if is_cloud or is_embedded or st.session_state.get("live_api_base_url"):
                 with st.expander("🔌 Live Backend Bridge", expanded=(is_cloud and is_embedded)):
                     with st.form("sidebar_live_bridge_form"):

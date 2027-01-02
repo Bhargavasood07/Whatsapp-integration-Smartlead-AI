@@ -66,22 +66,29 @@ def _canonical_phone(raw: str | None) -> str:
     return txt
 
 
-async def _upsert_contact(conn: Any, phone: str, name: str | None = None) -> str:
+async def _upsert_contact(
+    conn: Any,
+    phone: str,
+    name: str | None = None,
+    workspace_email: str | None = None,
+) -> str:
     from app.services.openwa_sync import choose_best_customer_name, is_phone_like_name
+    from app.services.workspaces import current_workspace_email
 
+    ws = (workspace_email or current_workspace_email()).strip().lower()
     canon = _canonical_phone(phone)
     clean_name = choose_best_customer_name(name, phone=canon)
     async with conn.cursor() as cur:
         await cur.execute(
             """
-            INSERT INTO contacts (phone, name)
-            VALUES (%s, %s)
-            ON CONFLICT (phone) DO UPDATE SET
+            INSERT INTO contacts (workspace_email, phone, name)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (workspace_email, phone) DO UPDATE SET
                 name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
                 updated_at = NOW()
             RETURNING id, name
             """,
-            (canon, clean_name),
+            (ws, canon, clean_name),
         )
         row = await cur.fetchone()
         contact_id = str(row["id"])

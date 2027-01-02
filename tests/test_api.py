@@ -322,7 +322,7 @@ def test_agent_status_endpoint(monkeypatch):
         async def fetchall(self):
             if "from jobs group by status" in self._last_sql:
                 return [{"status": "done", "cnt": 5}, {"status": "pending", "cnt": 1}]
-            if "from messages group by source" in self._last_sql:
+            if "from messages" in self._last_sql and "group by" in self._last_sql:
                 return [{"source": "live", "cnt": 7}, {"source": "echo", "cnt": 2}]
             if "from events order by" in self._last_sql:
                 return [{"id": "evt_1", "type": "whatsapp.inbound_message.received", "received_at": "2026-12-30T00:00:00Z"}]

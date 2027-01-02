@@ -13,6 +13,7 @@ import httpx
 
 from app.config import settings
 from app.services.openwa import OpenWAClient, OpenWAError, extract_phone_from_openwa
+from app.services.workspaces import current_workspace_email, workspace_setting
 from app.workers.history_import import _parse_ts
 
 logger = logging.getLogger(__name__)
@@ -326,20 +327,24 @@ async def rehome_lid_contact_in_db(
     if not lid_digits or not real_digits or lid_digits == real_digits or not real_phone.startswith("+"):
         return False
 
+    ws_email = current_workspace_email()
     legacy_candidates = tuple(
         dict.fromkeys([lid_jid.strip(), f"{lid_digits}@lid", f"+{lid_digits}", lid_digits])
     )
     async with conn.cursor() as cur:
         placeholders = ", ".join(["%s"] * len(legacy_candidates))
         await cur.execute(
-            f"SELECT id, phone, name FROM contacts WHERE phone IN ({placeholders})",
-            legacy_candidates,
+            f"SELECT id, phone, name FROM contacts WHERE workspace_email = %s AND phone IN ({placeholders})",
+            (ws_email, *legacy_candidates),
         )
         legacy_rows = await cur.fetchall()
         if not legacy_rows:
             return False
 
-        await cur.execute("SELECT id, phone, name FROM contacts WHERE phone = %s", (real_phone,))
+        await cur.execute(
+            "SELECT id, phone, name FROM contacts WHERE workspace_email = %s AND phone = %s",
+            (ws_email, real_phone),
+        )
         target_row = await cur.fetchone()
 
     changed = False
@@ -370,11 +375,12 @@ async def repair_existing_lid_contacts(
     session_id: str | None = None,
 ) -> int:
     """Repair existing DB contacts that still hold fake `+<lid>` phone numbers or placeholder names."""
-    if not settings.openwa_api_key.strip():
+    api_key = str((client.api_key if client else "") or workspace_setting("openwa_api_key", "") or settings.openwa_api_key).strip()
+    if not api_key:
         return 0
 
     owa = client or OpenWAClient()
-    sid = (session_id or owa.session_id or settings.openwa_session_id or "").strip()
+    sid = (session_id or owa.session_id or str(workspace_setting("openwa_session_id", "") or settings.openwa_session_id) or "").strip()
     if not sid:
         try:
             sid = await owa.resolve_session_id()
@@ -383,12 +389,14 @@ async def repair_existing_lid_contacts(
 
     smeta = await _get_session_meta(owa, sid)
     owner_names = tuple(o for o in (smeta.get("push_name"),) if o)
+    ws_email = current_workspace_email()
 
     async with conn.cursor() as cur:
-        await cur.execute("SELECT id, phone, name FROM contacts")
+        await cur.execute("SELECT id, phone, name FROM contacts WHERE workspace_email = %s", (ws_email,))
         contacts = await cur.fetchall()
         await cur.execute(
-            "SELECT contact_id, wamid FROM messages WHERE wamid LIKE '%@lid%'"
+            "SELECT contact_id, wamid FROM messages WHERE wamid LIKE '%@lid%' AND contact_id IN (SELECT id FROM contacts WHERE workspace_email = %s)",
+            (ws_email,),
         )
         lid_msgs = await cur.fetchall()
 
@@ -489,7 +497,8 @@ async def sync_openwa_recent_messages(
     from app.workers.history_import import _upsert_contact
     from app.workers.message_worker import _process_analyze_marketing
 
-    if not settings.openwa_api_key.strip():
+    api_key = str((client.api_key if client else "") or workspace_setting("openwa_api_key", "") or settings.openwa_api_key).strip()
+    if not api_key:
         return {
             "status": "skipped",
             "reason": "OPENWA_API_KEY not configured",
@@ -515,7 +524,7 @@ async def sync_openwa_recent_messages(
         }
 
     smeta = await _get_session_meta(owa, sid)
-    biz_digits = _digits(smeta.get("phone") or settings.wa_business_number)
+    biz_digits = _digits(smeta.get("phone") or workspace_setting("wa_business_number", ""))
     owner_names = tuple(o for o in (smeta.get("push_name"),) if o)
 
     if redrive_failures:
