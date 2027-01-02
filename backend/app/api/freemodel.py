@@ -4,6 +4,7 @@ import hmac
 import logging
 from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
@@ -22,6 +23,8 @@ from app.services.freemodel import (
     resolve_approval_branch,
     run_waiting_leads_digest,
 )
+from app.services.openwa import OpenWAError
+from app.services.whapi import WhapiError
 from app.services.ycloud import YCloudError
 
 logger = logging.getLogger(__name__)
@@ -189,7 +192,7 @@ async def approve_freemodel_reply(
         return res
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (ValueError, YCloudError) as exc:
+    except (ValueError, YCloudError, WhapiError, OpenWAError, httpx.HTTPStatusError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.auth import require_owner
 from app.db import pool
 from app.schemas import ApproveDraftRequest, RejectDraftRequest
+from app.services.openwa import OpenWAError
 from app.services.whapi import WhapiError, get_whatsapp_client
 from app.services.ycloud import YCloudError
 
@@ -118,7 +119,7 @@ async def approve_draft(
             external_id=f"draft:{draft_id}",
         )
         wamid = result.get("wamid") or result.get("id")
-    except (YCloudError, WhapiError, Exception) as exc:
+    except (YCloudError, WhapiError, OpenWAError, Exception) as exc:
         logger.error("Failed to send approved draft %s: %s", draft_id, type(exc).__name__)
         async with pool.connection() as conn:
             async with conn.cursor() as cur:

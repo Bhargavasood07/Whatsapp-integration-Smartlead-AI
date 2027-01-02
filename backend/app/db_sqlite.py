@@ -61,8 +61,15 @@ CREATE TABLE IF NOT EXISTS leads (
     score               TEXT NOT NULL DEFAULT 'Cold' CHECK (score IN ('Hot', 'Warm', 'Cold')),
     stage               TEXT NOT NULL DEFAULT 'Interested' CHECK (stage IN ('Interested', 'Negotiating', 'Converted', 'Lost')),
     product_interest    TEXT,
+    service_needed      TEXT,
+    client_name         TEXT,
+    sender_name         TEXT,
     quantity            TEXT,
+    order_size          TEXT,
+    rate                TEXT,
+    quality             TEXT,
     target_date         TEXT,
+    delivery_through    TEXT,
     latest_intent       TEXT,
     latest_sentiment    TEXT DEFAULT 'neutral',
     keywords            TEXT NOT NULL DEFAULT '[]',
@@ -521,6 +528,17 @@ def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE leads ADD COLUMN urgency TEXT")
     if "insight_summary" not in lead_cols:
         conn.execute("ALTER TABLE leads ADD COLUMN insight_summary TEXT")
+    for col in (
+        "client_name",
+        "sender_name",
+        "rate",
+        "quality",
+        "order_size",
+        "service_needed",
+        "delivery_through",
+    ):
+        if col not in lead_cols:
+            conn.execute(f"ALTER TABLE leads ADD COLUMN {col} TEXT")
     if "urgency" not in ta_cols:
         conn.execute("ALTER TABLE text_analyses ADD COLUMN urgency TEXT")
     if "excel_sync_status" not in msg_cols:
@@ -552,8 +570,14 @@ class SQLitePool:
     def open_sync(self) -> None:
         path = Path(self._db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
+        self._conn = sqlite3.connect(str(path), check_same_thread=False, timeout=20.0)
         self._conn.row_factory = sqlite3.Row
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+        except sqlite3.Error:
+            pass
         self._conn.executescript(SQLITE_SCHEMA)
         _ensure_sqlite_migrations(self._conn)
         _seed_sqlite_if_empty(self._conn)

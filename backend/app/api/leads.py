@@ -3,8 +3,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.auth import require_owner
+from app.config import settings
 from app.db import pool
 from app.schemas import LeadPatchRequest
+from app.services.excel_workbook import upsert_lead_entry_to_excel
+from app.services.sheets import sync_google_sheet_bidirectional
 
 router = APIRouter(prefix="/leads", tags=["leads"], dependencies=[Depends(require_owner)])
 
@@ -39,9 +42,16 @@ async def list_leads(
                     l.source,
                     l.score,
                     l.stage,
+                    l.client_name,
+                    l.sender_name,
                     l.product_interest,
+                    l.service_needed,
                     l.quantity,
+                    l.order_size,
+                    l.rate,
+                    l.quality,
                     l.target_date,
+                    l.delivery_through,
                     l.latest_intent,
                     l.latest_sentiment,
                     l.keywords,
@@ -57,6 +67,11 @@ async def list_leads(
                     l.updated_at,
                     l.urgency,
                     l.insight_summary,
+                    (
+                        SELECT m.body FROM messages m
+                        WHERE m.contact_id = l.contact_id
+                        ORDER BY m.sent_at DESC LIMIT 1
+                    ) AS last_message_body,
                     (
                         SELECT m.body FROM messages m
                         WHERE m.contact_id = l.contact_id AND m.source = 'echo'
@@ -92,14 +107,38 @@ async def update_lead(lead_id: UUID, payload: LeadPatchRequest) -> dict:
                 UPDATE leads
                 SET {', '.join(set_clauses)}
                 WHERE id = %s
-                RETURNING id, contact_id, source, score, stage, product_interest, quantity, target_date,
-                          latest_intent, latest_sentiment, keywords, message_count, last_interaction_at,
-                          followup_status, followup_plan, notes, next_followup_at, updated_at
+                RETURNING id, contact_id, source, score, stage, client_name, sender_name,
+                          product_interest, service_needed, quantity, order_size, rate, quality,
+                          target_date, delivery_through, latest_intent, latest_sentiment, keywords,
+                          message_count, last_interaction_at, followup_status, followup_plan, notes,
+                          urgency, insight_summary, next_followup_at, updated_at
                 """,
                 tuple(values),
             )
             row = await cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Lead not found")
+            await cur.execute("SELECT phone, name FROM contacts WHERE id = %s", (str(row["contact_id"]),))
+            contact = await cur.fetchone() or {}
         await conn.commit()
+
+        if settings.google_sheet_id.strip() and settings.google_sheet_auto_sync_enabled:
+            try:
+                await sync_google_sheet_bidirectional(conn, force_push=True, pull_edits=False)
+            except Exception:
+                pass
+
+    if settings.excel_sync_enabled:
+        try:
+            upsert_lead_entry_to_excel(
+                lead_row={
+                    **row,
+                    "phone": contact.get("phone"),
+                    "name": contact.get("name"),
+                    "order_quantity": row.get("quantity"),
+                    "time_due": row.get("target_date"),
+                }
+            )
+        except Exception:
+            pass
     return {"status": "updated", "lead": row}

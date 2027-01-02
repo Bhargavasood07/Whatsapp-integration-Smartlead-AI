@@ -1,0 +1,238 @@
+{
+  "name": "WA-SmartLead - Daily Google Sheet Refresh & Verification",
+  "description": "Runs daily at 00:05 Asia/Kolkata (and via on-demand Google Sheet webhook) to archive OldSheetSnapshot, refresh today's WhatsAppLeads New Sheet, verify SHA-256 checksums, and expose CSV/ZIP verification downloads.",
+  "nodes": [
+    {
+      "id": "473017bc-3eee-4222-993c-55c2cf09f7a5",
+      "name": "Daily 00:05 IST Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [0, 96],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 0,
+              "triggerAtMinute": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d683c00c-720b-4c43-9beb-d64f10c4d463",
+      "name": "Build Scheduled Rollover Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [260, 96],
+      "notes": "Reads SMARTLEAD_API_URL and N8N_WEBHOOK_SECRET from container env to build authenticated daily rollover request.",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\nreturn [{\n  json: {\n    rollover_url: smartleadBase + '/integrations/sheets/daily-rollover?force=false&sync_google_sheet=true',\n    n8n_secret: n8nSecret,\n  },\n}];"
+      }
+    },
+    {
+      "id": "a7745aa2-0b81-4683-bfd6-8e36cf78d92d",
+      "name": "Run Daily Sheet Rollover",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [520, 96],
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Build Scheduled Rollover Request').item.json.rollover_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-N8N-Secret", "value": "={{ $('Build Scheduled Rollover Request').item.json.n8n_secret }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "contentType": "json",
+        "jsonBody": "{}",
+        "options": { "timeout": 20000 }
+      }
+    },
+    {
+      "id": "39c21dc2-57f9-49fa-b329-cbc49a30d540",
+      "name": "Mark Daily Rollover Verified",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [800, 32],
+      "parameters": {}
+    },
+    {
+      "id": "8422e6ae-a205-428d-92ae-edbba4f2af59",
+      "name": "Handle Scheduled Rollover Error",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [800, 176],
+      "parameters": {}
+    },
+    {
+      "id": "e808df45-b597-4cd5-892e-f11a426f63b5",
+      "name": "Receive Rollover Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [0, 384],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "openwa-sheets-rollover",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": { "allowedOrigins": "*" }
+      }
+    },
+    {
+      "id": "694e698b-53bd-4365-b9cd-f7c5437eff7e",
+      "name": "Prepare Webhook Rollover",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [260, 384],
+      "notes": "Validates incoming Apps Script/n8n secret and prepares backend daily-rollover request.",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\nconst req = $('Receive Rollover Webhook').first().json || {};\nconst body = req.body && typeof req.body === 'object' ? req.body : req;\nconst headers = req.headers && typeof req.headers === 'object' ? req.headers : {};\nconst supplied = String(headers['x-n8n-secret'] || headers['x-apps-script-secret'] || body.secret || req.query?.secret || '').trim();\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\nconst gasSecret = safeEnv('GOOGLE_APPS_SCRIPT_SECRET');\nconst accepted = [n8nSecret, gasSecret].filter(Boolean);\nconst authorized = accepted.length === 0 || accepted.includes(supplied);\nconst forceFlag = body.force === undefined ? true : Boolean(body.force);\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\n\nreturn [{\n  json: {\n    authorized,\n    force: forceFlag,\n    rollover_url: smartleadBase + '/integrations/sheets/daily-rollover?force=' + (forceFlag ? 'true' : 'false') + '&sync_google_sheet=true',\n    n8n_secret: n8nSecret,\n  },\n}];"
+      }
+    },
+    {
+      "id": "f529081d-2207-442a-bbfd-77692aa314df",
+      "name": "Check Rollover Auth",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [520, 384],
+      "parameters": {
+        "combinator": "and",
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "rollover-auth-ok",
+              "leftValue": "={{ $('Prepare Webhook Rollover').item.json.authorized }}",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 }
+        }
+      }
+    },
+    {
+      "id": "c1346a66-4bd3-4752-9241-17da6f5646d5",
+      "name": "Respond Rollover Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [784, 512],
+      "parameters": {
+        "respondWith": "json",
+        "respondBody": { "error": "unauthorized", "message": "Invalid or missing rollover webhook secret" },
+        "options": { "responseCode": 401 }
+      }
+    },
+    {
+      "id": "0b648593-0c52-442f-8d96-722b483e3082",
+      "name": "Forward Rollover to SmartLead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [784, 320],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Prepare Webhook Rollover').item.json.rollover_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-N8N-Secret", "value": "={{ $('Prepare Webhook Rollover').item.json.n8n_secret }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "contentType": "json",
+        "jsonBody": "{}",
+        "options": { "timeout": 20000 }
+      }
+    },
+    {
+      "id": "615c5b62-1adf-4765-8477-cb78dd831f38",
+      "name": "Respond Rollover OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [1056, 256],
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": { "responseCode": 200 }
+      }
+    },
+    {
+      "id": "ac16aefa-05ff-4469-b2a8-de1428016639",
+      "name": "Respond Rollover Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [1056, 416],
+      "parameters": {
+        "respondWith": "json",
+        "respondBody": { "error": "rollover_error", "message": "Daily verification rollover backend call failed" },
+        "options": { "responseCode": 502 }
+      }
+    },
+    {
+      "id": "dce87577-8af8-4369-b297-f48dca923fb0",
+      "name": "Catch Unhandled Rollover Failure",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 672],
+      "parameters": {}
+    },
+    {
+      "id": "d42a177b-2374-47dd-80c0-113a457499ab",
+      "name": "Record Unhandled Rollover Error",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [260, 672],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Daily 00:05 IST Trigger": { "main": [[{ "node": "Build Scheduled Rollover Request", "type": "main", "index": 0 }]] },
+    "Build Scheduled Rollover Request": { "main": [[{ "node": "Run Daily Sheet Rollover", "type": "main", "index": 0 }]] },
+    "Run Daily Sheet Rollover": {
+      "main": [
+        [{ "node": "Mark Daily Rollover Verified", "type": "main", "index": 0 }],
+        [{ "node": "Handle Scheduled Rollover Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Receive Rollover Webhook": { "main": [[{ "node": "Prepare Webhook Rollover", "type": "main", "index": 0 }]] },
+    "Prepare Webhook Rollover": { "main": [[{ "node": "Check Rollover Auth", "type": "main", "index": 0 }]] },
+    "Check Rollover Auth": {
+      "main": [
+        [{ "node": "Forward Rollover to SmartLead", "type": "main", "index": 0 }],
+        [{ "node": "Respond Rollover Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Forward Rollover to SmartLead": {
+      "main": [
+        [{ "node": "Respond Rollover OK", "type": "main", "index": 0 }],
+        [{ "node": "Respond Rollover Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Catch Unhandled Rollover Failure": { "main": [[{ "node": "Record Unhandled Rollover Error", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Kolkata" }
+}

@@ -6,29 +6,15 @@ import ui_theme
 ui_theme.setup_page("Follow-Up Management", icon="📅")
 api_client.require_login()
 
+health = api_client.get_health_safe()
+refresh_secs = ui_theme.live_refresh_seconds(health, default=15)
+
 ui_theme.render_hero(
     "Follow-Up Management",
-    "Action queues organized by AI lead bifurcation: Priority (Hot), Regular (Warm), and Long-Term Nurturing (Cold)",
+    "Action queues organized by AI lead bifurcation (Priority Hot, Warm, Cold) — synced with Google Sheets within 30s",
 )
 
-try:
-    leads = api_client.get("/leads").get("items", [])
-except Exception as exc:
-    st.error(f"Failed to load follow-ups: {exc}")
-    st.stop()
-
-active_leads = [l for l in leads if l.get("stage") not in ("Converted", "Lost")]
-hot_leads = [l for l in active_leads if l["score"] == "Hot"]
-warm_leads = [l for l in active_leads if l["score"] == "Warm"]
-cold_leads = [l for l in active_leads if l["score"] == "Cold"]
-
-tab_hot, tab_warm, tab_cold = st.tabs(
-    [
-        f"🔥 Priority Follow-up ({len(hot_leads)})",
-        f"🌤️ Regular Follow-up ({len(warm_leads)})",
-        f"❄️ Long-Term Nurturing ({len(cold_leads)})",
-    ]
-)
+auto_refresh = st.toggle(f"⚡ Auto-Refresh Follow-Up Queues ({refresh_secs}s)", value=True, key="fu_auto_refresh")
 
 
 def _render_bucket(bucket_leads: list[dict], key_prefix: str) -> None:
@@ -60,9 +46,39 @@ def _render_bucket(bucket_leads: list[dict], key_prefix: str) -> None:
                 st.rerun()
 
 
-with tab_hot:
-    _render_bucket(hot_leads, "hot")
-with tab_warm:
-    _render_bucket(warm_leads, "warm")
-with tab_cold:
-    _render_bucket(cold_leads, "cold")
+def _render_followups_live() -> None:
+    try:
+        leads = api_client.get("/leads").get("items", [])
+    except Exception as exc:
+        st.error(f"Failed to load follow-ups: {exc}")
+        return
+
+    active_leads = [l for l in leads if l.get("stage") not in ("Converted", "Lost")]
+    hot_leads = [l for l in active_leads if l["score"] == "Hot"]
+    warm_leads = [l for l in active_leads if l["score"] == "Warm"]
+    cold_leads = [l for l in active_leads if l["score"] == "Cold"]
+
+    tab_hot, tab_warm, tab_cold = st.tabs(
+        [
+            f"🔥 Priority Follow-up ({len(hot_leads)})",
+            f"🌤️ Regular Follow-up ({len(warm_leads)})",
+            f"❄️ Long-Term Nurturing ({len(cold_leads)})",
+        ]
+    )
+
+    with tab_hot:
+        _render_bucket(hot_leads, "hot")
+    with tab_warm:
+        _render_bucket(warm_leads, "warm")
+    with tab_cold:
+        _render_bucket(cold_leads, "cold")
+
+
+if auto_refresh and hasattr(st, "fragment"):
+    @st.fragment(run_every=refresh_secs)
+    def _auto_followups_fragment() -> None:
+        _render_followups_live()
+
+    _auto_followups_fragment()
+else:
+    _render_followups_live()

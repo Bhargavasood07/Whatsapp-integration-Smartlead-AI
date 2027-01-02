@@ -1,0 +1,307 @@
+{
+  "updatedAt": "2027-01-02T05:48:25.847Z",
+  "createdAt": "2027-01-02T05:34:45.826Z",
+  "id": "iyIvZeU36w1L6f6V",
+  "name": "WA-SmartLead - Excel Lead Storage and Analysis",
+  "description": "Extracts Hot/Warm/Cold leads and 9 order attributes (quantity, rate, quality, client/sender name, time due, order size, service needed, delivery through), writes to SmartLead Excel workbook (.xlsx) & DB, and outputs analyzed XLSX snapshot.",
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "id": "4b38c61c-ceaa-4062-8c84-0927ad5a6ce7",
+      "name": "Receive Lead Entry Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "openwa-excel-log",
+        "authentication": "none",
+        "responseMode": "onReceived"
+      },
+      "webhookId": "19afaceb-3908-4071-9dc6-1d7b0c901237"
+    },
+    {
+      "id": "6bb08949-de31-4447-a339-4f5031c67887",
+      "name": "Extract Order and Lead Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        224
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\n\nconst rawInput = $input.first().json;\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\nconst text = String(payload.message || payload.body || payload.text || '').trim();\nconst lower = text.toLowerCase();\n\nconst qtyMatch = text.match(/\\b(\\d+(?:,\\d{3})?)\\s+(?:[a-zA-Z-]+\\s+){0,6}(boxes|hampers|units|pcs|pieces|sets|packs|cartons|kits|kg|kgs|grams|g|items)\\b/i);\nconst altQty = text.match(/\\b(?:qty|quantity|order\\s*(?:of|for)?|need)\\s*[:=-]?\\s*(\\d{1,6})\\b/i);\nconst qtyDigits = qtyMatch ? qtyMatch[1].replace(/,/g, '') : (altQty ? altQty[1] : '');\nconst orderQty = String(\n  payload.order_quantity ||\n  payload.quantity ||\n  (qtyMatch ? (qtyMatch[1] + ' ' + qtyMatch[2].toLowerCase()) : (altQty ? altQty[1] : '')) ||\n  ''\n).trim();\n\nconst rateMatch = text.match(/(?:(?:\u20b9|rs\\.?|inr|\\$|usd)\\s*[\\d,]+(?:\\.\\d+)?(?:\\s*(?:\\/|per)\\s*[a-zA-Z]+)?|[\\d,]+(?:\\.\\d+)?\\s*(?:\\/|per)\\s*(?:box|hamper|pc|piece|unit|set|pack|kg|item)|(?:rate|price|budget|quote)\\s*(?:is|of|around|under|at|:)?\\s*(?:\u20b9|rs\\.?|inr|\\$)?\\s*[\\d,]+k?\\b)/i);\nconst rate = String(payload.rate || (rateMatch ? rateMatch[0].replace(/\\s+/g, ' ').trim() : '')).trim();\n\nconst qualityTerms = [\n  ['premium', 'Premium'], ['luxury', 'Luxury'], ['gold foil', 'Gold Foil'], ['foil', 'Foil Finish'],\n  ['rigid', 'Rigid Board'], ['velvet', 'Velvet Finish'], ['matte', 'Matte Finish'], ['glossy', 'Glossy Finish'],\n  ['magnetic', 'Magnetic Lid'], ['wooden', 'Wooden'], ['acrylic', 'Acrylic'], ['mdf', 'MDF'],\n  ['kraft', 'Kraft'], ['eco', 'Eco-Friendly'], ['standard', 'Standard'], ['custom', 'Customised'],\n];\nconst qualityHits = qualityTerms.filter(([k]) => lower.includes(k)).map(([, label]) => label);\nconst quality = String(payload.quality || qualityHits.slice(0, 3).join(', ')).trim();\n\nconst dueMatch = text.match(/\\b(\\d{1,2}(?:st|nd|rd|th)?\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\\s+\\d{4})?|\\d{1,2}[\\/-]\\d{1,2}(?:[\\/-]\\d{2,4})?|(?:next|this)\\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month)|(?:by\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|eod)|within\\s+\\d+\\s*(?:days?|hours?|weeks?))\\b/i);\nconst timeDue = String(payload.time_due || payload.target_date || (dueMatch ? dueMatch[1].replace(/^by\\s+/i, '').trim() : '')).trim();\n\nconst dimMatch = text.match(/\\b(\\d+(?:\\.\\d+)?\\s*[x\u00d7*]\\s*\\d+(?:\\.\\d+)?(?:\\s*[x\u00d7*]\\s*\\d+(?:\\.\\d+)?)?\\s*(?:inch|inches|in|cm|mm|ft)?)\\b/i);\nconst qtyNum = qtyDigits ? Number(qtyDigits) : NaN;\nlet tier = '';\nif (!Number.isNaN(qtyNum)) {\n  if (qtyNum >= 100) tier = 'Bulk (' + qtyNum + ' units)';\n  else if (qtyNum >= 50) tier = 'Large (' + qtyNum + ' units)';\n  else if (qtyNum >= 15) tier = 'Medium (' + qtyNum + ' units)';\n  else tier = 'Small (' + qtyNum + ' units)';\n}\nconst orderSize = String(payload.order_size || [dimMatch ? dimMatch[1].trim() : '', tier].filter(Boolean).join(' \u00b7 ')).trim();\n\nconst deliveryMap = [\n  ['blue dart', 'BlueDart Courier'], ['bluedart', 'BlueDart Courier'], ['dtdc', 'DTDC Courier'],\n  ['delhivery', 'Delhivery'], ['shiprocket', 'Shiprocket'], ['porter', 'Porter Local Delivery'],\n  ['dunzo', 'Dunzo Local'], ['speed post', 'India Speed Post'], ['fedex', 'FedEx Express'],\n  ['dhl', 'DHL Express'], ['self pickup', 'Self Pickup'], ['pickup', 'Self Pickup'],\n  ['air', 'Air Express Courier'], ['courier', 'Courier Partner'], ['deliver', 'Courier / Doorstep Delivery'],\n  ['shipping', 'Courier Shipping'],\n];\nconst dlvHit = deliveryMap.find(([k]) => lower.includes(k));\nconst deliveryThrough = String(payload.delivery_through || (dlvHit ? dlvHit[1] : '')).trim();\n\nlet serviceNeeded = String(payload.service_needed || payload.product_interest || '').trim();\nif (!serviceNeeded) {\n  const inqMatch = text.match(/\\b(?:enquir(?:y|ies)|inquir(?:y|ies)|query|interested\\s+in)\\s+(?:about|for|of|on)?\\s*(?:the\\s+)?([a-zA-Z][a-zA-Z0-9 &-]{2,30})/i);\n  if (lower.includes('wedding') && lower.includes('hamper')) serviceNeeded = 'Custom Wedding Gift Hampers';\n  else if (lower.includes('corporate')) serviceNeeded = 'Corporate Gifting & Hampers';\n  else if (lower.includes('hamper')) serviceNeeded = 'Custom Gift Hampers';\n  else if (lower.includes('box') || lower.includes('packaging')) serviceNeeded = 'Custom Gift Boxes & Packaging';\n  else if (inqMatch) serviceNeeded = 'Product Enquiry (' + inqMatch[1].replace(/[?.!,]+$/g, '').trim() + ')';\n  else serviceNeeded = 'Custom Gifting & Packaging';\n}\n\nconst senderName = String(payload.sender_name || payload.name || payload.phone || 'Customer').trim();\nconst clientMatch = text.match(/\\b(?:client|company|for client|on behalf of|customer)\\s*[:=-]?\\s*([A-Z][A-Za-z0-9 .&'-]{1,40})|\\bfor\\s+([A-Z][A-Za-z0-9&'.-]+(?:\\s+[A-Z][A-Za-z0-9&'.-]+){0,2})(?=\\s+(?:at|due|via|on|by|with|in|@)\\b|[,.]|$)/);\nconst candClient = clientMatch ? String(clientMatch[1] || clientMatch[2] || '').trim() : '';\nconst nonNames = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday','tomorrow','today','next','this'];\nconst resolvedClient = (candClient && !nonNames.includes(candClient.split(/\\s+/)[0].toLowerCase())) ? candClient : senderName;\nconst explicitClient = String(payload.client_name || '').trim();\nconst clientName = (explicitClient && explicitClient !== senderName) ? explicitClient : resolvedClient;\n\nlet score = String(payload.score || '').trim();\nif (!['Hot', 'Warm', 'Cold'].includes(score)) {\n  const isOrder = /(want to order|place order|book now|how to pay|upi|gpay|phonepe|confirm order|order)/i.test(lower);\n  const isPrice = /(price|cost|rate|quote|discount|bulk|custom|budget|enquiry|inquiry|query)/i.test(lower);\n  if (isOrder || (orderQty && timeDue) || /(urgent|asap)/i.test(lower)) score = 'Hot';\n  else if (isPrice || orderQty || rate || quality) score = 'Warm';\n  else score = 'Cold';\n}\n\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\n\nreturn [\n  {\n    json: {\n      phone: String(payload.phone || ''),\n      client_name: clientName,\n      sender_name: senderName,\n      score,\n      stage: String(payload.stage || 'Interested'),\n      urgency: String(payload.urgency || (score === 'Hot' ? 'high' : (score === 'Warm' ? 'medium' : 'low'))),\n      intent: String(payload.intent || 'custom_order'),\n      sentiment: String(payload.sentiment || 'neutral'),\n      order_quantity: orderQty,\n      rate,\n      quality,\n      time_due: timeDue,\n      order_size: orderSize,\n      service_needed: serviceNeeded,\n      delivery_through: deliveryThrough,\n      summary: String(payload.summary || (score + ' lead (' + serviceNeeded + ') from WhatsApp chat.')),\n      message: text,\n      message_id: String(payload.message_id || ('n8n_excel_' + Date.now())),\n      message_type: String(payload.message_type || 'text'),\n      direction: String(payload.direction || 'inbound'),\n      received_at: String(payload.received_at || new Date().toISOString()),\n      keywords: Array.isArray(payload.keywords) ? payload.keywords : [],\n      ingest_url: smartleadBase + '/integrations/excel/n8n-ingest',\n      n8n_secret: n8nSecret,\n    },\n  },\n];"
+      }
+    },
+    {
+      "id": "70d2f1df-01e4-4bee-8503-22f2b7eaa8d5",
+      "name": "Store Entry in Excel Workbook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        496,
+        224
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Extract Order and Lead Fields').item.json.ingest_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $('Extract Order and Lead Fields').item.json.n8n_secret }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ phone: $('Extract Order and Lead Fields').item.json.phone, client_name: $('Extract Order and Lead Fields').item.json.client_name, sender_name: $('Extract Order and Lead Fields').item.json.sender_name, score: $('Extract Order and Lead Fields').item.json.score, stage: $('Extract Order and Lead Fields').item.json.stage, urgency: $('Extract Order and Lead Fields').item.json.urgency, intent: $('Extract Order and Lead Fields').item.json.intent, sentiment: $('Extract Order and Lead Fields').item.json.sentiment, order_quantity: $('Extract Order and Lead Fields').item.json.order_quantity, rate: $('Extract Order and Lead Fields').item.json.rate, quality: $('Extract Order and Lead Fields').item.json.quality, time_due: $('Extract Order and Lead Fields').item.json.time_due, order_size: $('Extract Order and Lead Fields').item.json.order_size, service_needed: $('Extract Order and Lead Fields').item.json.service_needed, delivery_through: $('Extract Order and Lead Fields').item.json.delivery_through, summary: $('Extract Order and Lead Fields').item.json.summary, message: $('Extract Order and Lead Fields').item.json.message, message_id: $('Extract Order and Lead Fields').item.json.message_id, message_type: $('Extract Order and Lead Fields').item.json.message_type, direction: $('Extract Order and Lead Fields').item.json.direction, received_at: $('Extract Order and Lead Fields').item.json.received_at, keywords: $('Extract Order and Lead Fields').item.json.keywords }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "5f14850c-0ff1-4890-a651-c057a26b67b7",
+      "name": "Verify Excel Stored Successfully",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        752,
+        96
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "excel-stored-check",
+              "leftValue": "={{ $('Store Entry in Excel Workbook').item.json.status === 'stored' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "c1187a37-10a8-4455-af76-d57806088011",
+      "name": "Prepare Analyzed Excel Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1024,
+        128
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const resp = $input.first().json || {};\nconst rows = (resp.analysis && Array.isArray(resp.analysis.rows)) ? resp.analysis.rows : [];\nif (!rows.length && resp.excel && resp.excel.lead) {\n  return [{ json: resp.excel.lead }];\n}\nreturn rows.map((row) => ({ json: row }));"
+      }
+    },
+    {
+      "id": "8d808cae-2788-49ea-922e-59e66b817d77",
+      "name": "Generate Excel XLSX Snapshot",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.2,
+      "position": [
+        1248,
+        128
+      ],
+      "parameters": {
+        "operation": "xlsx",
+        "binaryPropertyName": "excel_file",
+        "options": {
+          "fileName": "WA-SmartLead-Leads-Snapshot.xlsx",
+          "headerRow": true,
+          "sheetName": "WhatsAppLeads"
+        }
+      }
+    },
+    {
+      "id": "0cef3c05-36ee-419b-9f0f-e54e9a911c31",
+      "name": "Handle Excel Sync Failure",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1136,
+        192
+      ],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Receive Lead Entry Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Order and Lead Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Order and Lead Fields": {
+      "main": [
+        [
+          {
+            "node": "Store Entry in Excel Workbook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Entry in Excel Workbook": {
+      "main": [
+        [
+          {
+            "node": "Verify Excel Stored Successfully",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Excel Stored Successfully": {
+      "main": [
+        [
+          {
+            "node": "Prepare Analyzed Excel Rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Excel Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Analyzed Excel Rows": {
+      "main": [
+        [
+          {
+            "node": "Generate Excel XLSX Snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  },
+  "staticData": null,
+  "meta": {
+    "aiBuilderAssisted": true,
+    "builderVariant": "mcp"
+  },
+  "nodeGroups": [
+    {
+      "id": "7b498372-180b-4058-8f40-97132c2c51cf",
+      "name": "Extract and Store in Excel",
+      "nodeIds": [
+        "6bb08949-de31-4447-a339-4f5031c67887",
+        "70d2f1df-01e4-4bee-8503-22f2b7eaa8d5"
+      ],
+      "description": "Extracts Hot/Warm/Cold and 9 order fields, then persists the WhatsApp lead row to WA-SmartLead-Leads.xlsx and SmartLead DB."
+    },
+    {
+      "id": "a0315de6-8362-4fa1-b2bb-af7c852cb607",
+      "name": "Build Analyzed Excel Snapshot",
+      "nodeIds": [
+        "c1187a37-10a8-4455-af76-d57806088011",
+        "8d808cae-2788-49ea-922e-59e66b817d77"
+      ],
+      "description": "Maps analyzed Excel workbook rows into a downloadable native XLSX spreadsheet snapshot."
+    }
+  ],
+  "versionId": "5170e1a4-7ea3-468c-9046-4ca367d49196",
+  "activeVersionId": "5170e1a4-7ea3-468c-9046-4ca367d49196",
+  "versionCounter": 3,
+  "triggerCount": 1,
+  "sourceWorkflowId": null,
+  "tags": [
+    {
+      "updatedAt": "2027-01-01T10:26:46.962Z",
+      "createdAt": "2027-01-01T10:26:46.962Z",
+      "id": "kgvcqdJieR3VQgvx",
+      "name": "smartlead"
+    },
+    {
+      "updatedAt": "2027-01-01T11:36:20.585Z",
+      "createdAt": "2027-01-01T11:36:20.585Z",
+      "id": "WNlYzn9PhBSwKJ7q",
+      "name": "openwa"
+    },
+    {
+      "updatedAt": "2027-01-02T05:35:07.028Z",
+      "createdAt": "2027-01-02T05:35:07.028Z",
+      "id": "KN409fCwV9rz0rPu",
+      "name": "excel"
+    },
+    {
+      "updatedAt": "2027-01-02T05:35:07.033Z",
+      "createdAt": "2027-01-02T05:35:07.033Z",
+      "id": "TrY7RNXghsfQ9dpP",
+      "name": "lead-analysis"
+    }
+  ],
+  "shared": [
+    {
+      "updatedAt": "2027-01-02T05:34:45.833Z",
+      "createdAt": "2027-01-02T05:34:45.833Z",
+      "role": "workflow:owner",
+      "workflowId": "iyIvZeU36w1L6f6V",
+      "projectId": "ebvqi25wvAxPxX5M",
+      "project": {
+        "updatedAt": "2027-01-01T10:35:28.845Z",
+        "createdAt": "2026-12-29T11:27:02.176Z",
+        "id": "ebvqi25wvAxPxX5M",
+        "name": "bhargava sood <bhargavasood5@gmail.com>",
+        "type": "personal",
+        "icon": null,
+        "description": null,
+        "customTelemetryTags": [],
+        "creatorId": "1dd1f7dd-13ff-4fa7-901a-15b107746aad"
+      }
+    }
+  ],
+  "versionMetadata": {
+    "name": "Publish Excel enquiry v3",
+    "description": "Publish general product enquiry extraction in Excel workflow."
+  }
+}

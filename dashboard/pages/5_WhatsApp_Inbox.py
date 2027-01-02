@@ -8,10 +8,13 @@ import ui_theme
 ui_theme.setup_page("WhatsApp Inbox", icon="📥")
 api_client.require_login()
 
+health = api_client.get_health_safe()
+sheet_url = (health or {}).get("google_sheet_url") or "https://docs.google.com/spreadsheets/d/1X5VmNqhYG5nLYN5sh8kscA0s3gDMBWCrby4UCrdtt98/edit?gid=0#gid=0"
+
 ui_theme.render_hero(
-    "WhatsApp Inbox & Excel Online Sync",
-    "Messages are stored in the database first. Microsoft Excel Online synchronization runs independently.",
-    '<span class="badge b-pos">Live Database Feed · Durable Excel Outbox</span>',
+    "WhatsApp Inbox & Google Sheet Sync",
+    "Messages stream from OpenWA → n8n → SmartLead DB and synchronize automatically into Google Sheets (WhatsAppMessages & WhatsAppLeads) within 30s.",
+    '<span class="badge b-pos">Live Database Feed · Google Sheets Sync ≤ 30s</span>',
 )
 
 if st.session_state.get("inbox_flash"):
@@ -30,17 +33,16 @@ def _err_txt(exc: Exception) -> str:
 
 
 try:
-    excel_st = api_client.get("/integrations/excel/status")
+    sheet_st = api_client.get("/integrations/sheets/status")
 except Exception as exc:
-    st.error(f"Could not load Excel integration status: {_err_txt(exc)}")
-    excel_st = {}
+    st.error(f"Could not load Google Sheet integration status: {_err_txt(exc)}")
+    sheet_st = {}
 
-c1, c2, c3, c4, c5 = st.columns(5)
+c1, c2, c3, c4 = st.columns([1.8, 1, 1, 1])
 search_q = c1.text_input("Search Customer Number / Name", placeholder="+9198... or Priya")
 score_f = c2.selectbox("Lead Score", ["All", "Hot", "Warm", "Cold"])
-excel_f = c3.selectbox("Excel Sync Status", ["All", "pending", "synced", "failed", "skipped"])
-dir_f = c4.selectbox("Direction", ["All", "inbound", "outbound"])
-use_dates = c5.checkbox("Filter by Date", value=False)
+dir_f = c3.selectbox("Direction", ["All", "inbound", "outbound"])
+use_dates = c4.checkbox("Filter by Date", value=False)
 
 date_from = None
 date_to = None
@@ -54,8 +56,6 @@ if search_q.strip():
     params["search"] = search_q.strip()
 if score_f != "All":
     params["score"] = score_f
-if excel_f != "All":
-    params["excel_status"] = excel_f
 if dir_f != "All":
     params["direction"] = dir_f
 if date_from:
@@ -71,7 +71,8 @@ except Exception as exc:
 
 items = inbox.get("items", [])
 summary = inbox.get("summary") or {}
-connected = bool(excel_st.get("connected"))
+last_state = sheet_st.get("last_sync_state") or {}
+live_sheet_url = sheet_st.get("google_sheet_url") or sheet_url
 
 ui_theme.render_kpi_cards(
     [
@@ -82,51 +83,76 @@ ui_theme.render_kpi_cards(
             "accent": "#38BDF8",
         },
         {
-            "label": "Excel Synced",
-            "value": summary.get("synced", 0),
-            "hint": f"Table: {excel_st.get('table', 'WhatsAppMessages')}",
+            "label": "Google Sheet Synced",
+            "value": last_state.get("messages_synced", summary.get("sheet_synced", 0)),
+            "hint": f"Tab: {sheet_st.get('messages_tab', 'WhatsAppMessages')}",
             "accent": "#34D399",
         },
         {
-            "label": "Pending Sync",
-            "value": summary.get("pending", 0),
-            "hint": "Queued for Excel connection" if summary.get("pending", 0) else "Queue empty",
+            "label": "Sheet Auto-Sync",
+            "value": f"{sheet_st.get('sync_interval_seconds', 20)}s",
+            "hint": f"Transport: {sheet_st.get('transport', 'ready')}",
             "accent": "#FBBF24",
         },
         {
-            "label": "Failed Sync",
-            "value": summary.get("failed", 0),
-            "hint": "Retryable with 1 click" if summary.get("failed", 0) else "0 sync errors",
-            "accent": "#EF4444" if summary.get("failed", 0) else "#34D399",
+            "label": "Edits Pulled Back",
+            "value": last_state.get("sheet_edits_applied", 0),
+            "hint": f"Last: {last_state.get('last_synced_at') or 'Live'}",
+            "accent": "#F59E0B",
         },
     ]
 )
 
-tab_msgs, tab_excel = st.tabs(
+tab_msgs, tab_sheet = st.tabs(
     [
         f"📥 Incoming & Outgoing Messages ({len(items)})",
-        "📊 Connect Microsoft Excel Online (Work / School Account)",
+        "📊 Google Sheet Two-Way Sync Settings",
     ]
 )
 
 with tab_msgs:
-    act1, act2, act3 = st.columns([1.4, 1.8, 3])
-    if act1.button("🔄 Refresh Inbox"):
-        st.rerun()
-    if act2.button("⬆️ Sync Pending to Excel Now", type="primary"):
+    act1, act2, act3, act4 = st.columns([1.6, 1.8, 1.4, 1.4])
+    if act1.button("🔄 Refresh & Catch Up OpenWA", width="stretch"):
         try:
-            res = api_client.post("/integrations/excel/sync-pending", {"limit": 100, "include_failed": True, "run_now": True})
+            sync_res = api_client.post("/automation/sync-openwa-inbox", {})
             st.session_state["inbox_flash"] = (
-                f"Excel Sync run: {res.get('synced', 0)} synced, {res.get('pending', 0)} pending, {res.get('failed', 0)} failed."
-                + (f" Note: {res['last_error']}" if res.get("last_error") else "")
+                f"OpenWA sync complete: {sync_res.get('messages_inserted', 0)} new messages caught up, "
+                f"{sync_res.get('contacts_repaired', 0)} contacts resolved."
+            )
+        except Exception:
+            pass
+        st.rerun()
+    if act2.button("📊 Sync Two-Way with Google Sheet", type="primary", width="stretch"):
+        try:
+            res = api_client.post("/integrations/sheets/sync-now", {})
+            st.session_state["inbox_flash"] = (
+                f"Google Sheet sync ({res.get('status')}): {res.get('rows_synced', 0)} lead(s), "
+                f"{res.get('messages_synced', 0)} message(s), {res.get('sheet_edits_applied', 0)} Sheet edit(s) pulled."
             )
             st.rerun()
         except Exception as exc:
-            st.error(f"Sync failed: {_err_txt(exc)}")
+            st.error(f"Google Sheet sync failed: {_err_txt(exc)}")
 
-    if not items:
-        st.info("No WhatsApp messages match the current filters.")
-    else:
+    act3.link_button("📗 Open Google Sheet", live_sheet_url, width="stretch")
+    inbox_refresh_sec = ui_theme.live_refresh_seconds(health, default=2)
+    auto_live = act4.toggle(f"Live Auto-Refresh ({inbox_refresh_sec}s)", value=True, key="inbox_auto_live")
+
+    @st.fragment(run_every=inbox_refresh_sec if auto_live else None)
+    def _render_live_inbox_table() -> None:
+        try:
+            fresh_inbox = api_client.get("/chats/messages/inbox", params=params)
+        except Exception as exc:
+            st.error(f"Could not load WhatsApp messages: {_err_txt(exc)}")
+            return
+        fresh_items = fresh_inbox.get("items", [])
+        fresh_summary = fresh_inbox.get("summary") or {}
+        st.caption(
+            f"{ui_theme.format_analysis_speed_line(health)} · Live DB Inbox: {fresh_summary.get('total', 0)} messages "
+            f"({fresh_summary.get('inbound', 0)} incoming)"
+        )
+        if not fresh_items:
+            st.info("No WhatsApp messages match the current filters.")
+            return
         df = pd.DataFrame(
             [
                 {
@@ -138,110 +164,33 @@ with tab_msgs:
                     "Direction": r.get("direction") or "inbound",
                     "Received At": str(r.get("received_at") or "")[:19].replace("T", " "),
                     "Lead Score": r.get("lead_score") or "Cold",
-                    "Excel Sync Status": str(r.get("excel_sync_status") or "pending").title(),
-                    "Sync Attempts": int(r.get("excel_sync_attempts") or 0),
-                    "Last Error": r.get("excel_last_error") or "",
+                    "Google Sheet Sync": str(r.get("google_sheet_sync_status") or "pending").title(),
+                    "Sheet Synced At": str(r.get("google_sheet_synced_at") or "-")[:19].replace("T", " "),
                 }
-                for r in items
+                for r in fresh_items
             ]
         )
         st.dataframe(df, width="stretch", hide_index=True)
 
-with tab_excel:
-    st.subheader("Connect Microsoft Excel Online (`WA-SmartLead-Messages.xlsx`)")
-    if connected:
-        st.success(
-            f"Microsoft Excel Online connected · Workbook: {excel_st.get('workbook', 'WA-SmartLead-Messages.xlsx')} "
-            + (f"({excel_st['account_email']})" if excel_st.get("account_email") else "")
-        )
-    else:
-        st.warning(
-            "Microsoft Graph's Excel Workbook REST API supports **Microsoft 365 Work / School (OneDrive for Business / SharePoint)** accounts, "
-            "not personal Outlook / Hotmail / OneDrive accounts."
-        )
+    _render_live_inbox_table()
 
+with tab_sheet:
+    st.subheader("Live Google Sheet Destination (`1X5VmNqhYG5nLYN5sh8kscA0s3gDMBWCrby4UCrdtt98`)")
     st.write(
         {
-            "Microsoft OAuth Status": "Connected (Encrypted Refresh Token in DB)" if connected else "Needs Authorization",
-            "Excel Sync Enabled": excel_st.get("excel_sync_enabled", True),
-            "Fernet Encryption Key": "Configured" if excel_st.get("has_encryption_key") else "Auto-generated on save",
-            "Workbook Path": excel_st.get("workbook", "WA-SmartLead-Messages.xlsx"),
-            "Formatted Table": excel_st.get("table", "WhatsAppMessages"),
-            "Columns": excel_st.get("columns", []),
+            "Google Sheet URL": live_sheet_url,
+            "Leads Tab (gid=0)": sheet_st.get("lead_tab", "WhatsAppLeads"),
+            "Messages Tab": sheet_st.get("messages_tab", "WhatsAppMessages"),
+            "Analytics Tab": sheet_st.get("analytics_tab", "AnalyticsSummary"),
+            "Runtime Transport": sheet_st.get("transport"),
+            "Last Synced At": last_state.get("last_synced_at") or "Not yet run in worker",
+            "Last Status": last_state.get("status") or "ready",
+            "Auto-Sync Interval (sec)": sheet_st.get("sync_interval_seconds", 20),
+            "Excel Writing Disabled": not bool(sheet_st.get("excel_sync_enabled")),
         }
     )
-
-    with st.expander("1. Configure Microsoft Entra Application (`EXCEL_CLIENT_ID`)", expanded=not bool(excel_st.get("oauth_app_configured"))):
-        with st.form("excel_oauth_config_form"):
-            e1, e2 = st.columns(2)
-            excel_client_id = e1.text_input("Microsoft Entra Client ID (`EXCEL_CLIENT_ID`)", placeholder="Paste Application (client) ID from Entra ID")
-            excel_tenant = e2.text_input("Tenant ID (`EXCEL_TENANT_ID`)", value=excel_st.get("excel_tenant_id") or "organizations")
-            e3, e4 = st.columns(2)
-            excel_wb = e3.text_input("Workbook Path (`EXCEL_WORKBOOK_PATH`)", value=excel_st.get("workbook") or "WA-SmartLead-Messages.xlsx")
-            excel_tbl = e4.text_input("Formatted Table Name (`EXCEL_TABLE_NAME`)", value=excel_st.get("table") or "WhatsAppMessages")
-            sync_enabled = st.checkbox(
-                "Automatically sync new WhatsApp messages to Excel Online in background worker",
-                value=bool(excel_st.get("excel_sync_enabled", True)),
-            )
-
-            if st.form_submit_button("💾 Save Excel Settings (Auto-Generates Fernet Key if Unset)", type="primary"):
-                try:
-                    api_client.post(
-                        "/integrations/excel/configure",
-                        {
-                            "excel_sync_enabled": sync_enabled,
-                            "excel_client_id": excel_client_id.strip(),
-                            "excel_tenant_id": excel_tenant.strip(),
-                            "excel_workbook_path": excel_wb.strip(),
-                            "excel_table_name": excel_tbl.strip(),
-                            "auto_generate_encryption_key": True,
-                        },
-                    )
-                    st.session_state["inbox_flash"] = "Microsoft Excel Online configuration saved."
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not save Excel settings: {_err_txt(exc)}")
-
-    st.markdown("### 2. Recommended Device-Code Sign-In (Public Client · No Client Secret Required)")
-    d_col1, d_col2 = st.columns(2)
-    with d_col1:
-        if st.button("🔐 Generate Microsoft Sign-In Code (`Files.ReadWrite`)", type="primary"):
-            try:
-                login = api_client.post("/integrations/excel/device-code")
-                st.session_state["excel_device_code"] = login["device_code"]
-                st.session_state["excel_user_code"] = login["user_code"]
-                st.session_state["excel_verify_uri"] = login.get("verification_uri") or "https://microsoft.com/devicelogin"
-                st.info(login.get("message") or "Open Microsoft sign-in and enter the code below.")
-            except Exception as exc:
-                st.error(f"Could not start Microsoft device login: {_err_txt(exc)}")
-
-    if st.session_state.get("excel_user_code"):
-        st.code(st.session_state["excel_user_code"], language=None)
-        st.markdown(f"[Open Microsoft Sign-In]({st.session_state.get('excel_verify_uri', 'https://microsoft.com/devicelogin')})")
-        if st.button("✅ I've Approved Access — Finish Connection"):
-            try:
-                result = api_client.post(
-                    "/integrations/excel/complete-device-login",
-                    {"device_code": st.session_state["excel_device_code"]},
-                )
-                if result.get("status") == "connected":
-                    pending = api_client.post("/integrations/excel/sync-pending", {"run_now": False})
-                    st.session_state["inbox_flash"] = (
-                        f"{result.get('message', 'Connected!')} Pending messages queued for sync: {pending.get('count', 0)}"
-                    )
-                    st.session_state.pop("excel_device_code", None)
-                    st.session_state.pop("excel_user_code", None)
-                    st.rerun()
-                else:
-                    st.info(result.get("message", "Approval is still pending. Try again shortly."))
-            except Exception as exc:
-                st.error(_err_txt(exc))
-
-    with d_col2:
-        if st.button("📄 Create / Verify `WA-SmartLead-Messages.xlsx` Workbook"):
-            try:
-                prov = api_client.post("/integrations/excel/provision-workbook", {})
-                st.session_state["inbox_flash"] = f"Workbook check: {prov.get('status')} (created={prov.get('created')})."
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Workbook verification failed: {_err_txt(exc)}")
+    st.info(
+        "Entries are no longer stored in Excel (`EXCEL_SYNC_ENABLED=false`). All leads, extracted order details, "
+        "messages, and summaries are routed to your Google Sheet. Open **Lead Management** to configure a 24/7 "
+        "Apps Script Web App URL or Service Account JSON if running headless outside Antigravity."
+    )

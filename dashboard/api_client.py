@@ -33,6 +33,13 @@ def get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return resp.json()
 
 
+def get_bytes(path: str, params: dict[str, Any] | None = None) -> bytes:
+    with httpx.Client(timeout=25.0) as client:
+        resp = client.get(f"{API_BASE_URL}{path}", headers=_headers(), params=params)
+        resp.raise_for_status()
+        return resp.content
+
+
 def post(path: str, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
     with httpx.Client(timeout=25.0) as client:
         resp = client.post(

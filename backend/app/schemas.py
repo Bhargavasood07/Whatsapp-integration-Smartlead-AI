@@ -31,9 +31,16 @@ FollowupStatus = Literal["pending", "scheduled", "completed", "overdue"]
 
 
 class LeadDetails(BaseModel):
+    client_name: str | None = None
+    sender_name: str | None = None
     product_interest: str | None = None
+    service_needed: str | None = None
     quantity: str | None = None
+    order_size: str | None = None
+    rate: str | None = None
+    quality: str | None = None
     target_date: str | None = None
+    delivery_through: str | None = None
     budget: str | None = None
     asks_price: bool = False
     asks_customisation: bool = False
@@ -61,10 +68,17 @@ class MarketingAnalysis(BaseModel):
     is_marketing: bool
     intent: IntentType = "other"
     sentiment: SentimentType = "neutral"
+    client_name: str | None = None
+    sender_name: str | None = None
     product_interest: str | None = None
+    service_needed: str | None = None
     urgency: Literal["low", "medium", "high"] = "low"
     quantity: str | None = None
+    order_size: str | None = None
+    rate: str | None = None
+    quality: str | None = None
     target_date: str | None = None
+    delivery_through: str | None = None
     asks_price: bool = False
     asks_customisation: bool = False
     asks_to_order_or_pay: bool = False
@@ -100,9 +114,16 @@ class LeadPatchRequest(BaseModel):
     score: LeadScore | None = None
     stage: LeadStage | None = None
     source: str | None = None
+    client_name: str | None = None
+    sender_name: str | None = None
     product_interest: str | None = None
+    service_needed: str | None = None
     quantity: str | None = None
+    order_size: str | None = None
+    rate: str | None = None
+    quality: str | None = None
     target_date: str | None = None
+    delivery_through: str | None = None
     followup_status: FollowupStatus | None = None
     notes: str | None = None
     next_followup_at: datetime | None = None

@@ -53,6 +53,13 @@ def _phone_digits(raw: str | None) -> str:
 
 def _canonical_phone(raw: str | None) -> str:
     txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    if txt.lower().endswith("@lid"):
+        # Never mangle an unresolved WhatsApp @lid privacy ID into a fake +phone number.
+        return txt
+    if "@" in txt:
+        txt = txt.split("@", 1)[0].strip()
     digits = _phone_digits(txt)
     if len(digits) >= 7:
         return f"+{digits}"
@@ -60,7 +67,10 @@ def _canonical_phone(raw: str | None) -> str:
 
 
 async def _upsert_contact(conn: Any, phone: str, name: str | None = None) -> str:
+    from app.services.openwa_sync import choose_best_customer_name, is_phone_like_name
+
     canon = _canonical_phone(phone)
+    clean_name = choose_best_customer_name(name, phone=canon)
     async with conn.cursor() as cur:
         await cur.execute(
             """
@@ -69,12 +79,19 @@ async def _upsert_contact(conn: Any, phone: str, name: str | None = None) -> str
             ON CONFLICT (phone) DO UPDATE SET
                 name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
                 updated_at = NOW()
-            RETURNING id
+            RETURNING id, name
             """,
-            (canon, name),
+            (canon, clean_name),
         )
         row = await cur.fetchone()
-    return str(row["id"])
+        contact_id = str(row["id"])
+        existing_name = row.get("name")
+        if clean_name and is_phone_like_name(existing_name, canon):
+            await cur.execute(
+                "UPDATE contacts SET name = %s, updated_at = NOW() WHERE id = %s",
+                (clean_name, contact_id),
+            )
+    return contact_id
 
 
 async def handle_history_event(

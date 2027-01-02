@@ -18,7 +18,7 @@ if not st.session_state.get("token"):
                     <div class="login-emblem">OM</div>
                     <h1 style="margin:0;font-size:1.7rem;font-weight:800;color:#F8FAFC;">O-Mission Crafting · SmartLead</h1>
                     <p style="margin:6px 0 18px 0;color:#94A3B8;font-size:0.92rem;">
-                        WhatsApp Chat Analysis &amp; Lead Intelligence Console
+                        WhatsApp Chat Analysis &amp; Google Sheet Lead Intelligence Console
                     </p>
                 </div>
                 """
@@ -41,135 +41,176 @@ if not st.session_state.get("token"):
 try:
     health = api_client.get("/health")
     ui_theme.render_sidebar(health)
-    summary = api_client.get("/analytics/summary")
-    leads = api_client.get("/leads").get("items", [])
 except Exception as exc:
     ui_theme.render_sidebar()
     st.error(f"Could not reach FastAPI backend: {exc}")
     st.stop()
 
-ov = summary.get("overview", {})
-total = ov.get("total_leads", 0)
-hot = ov.get("hot_leads", 0)
-warm = ov.get("warm_leads", 0)
-cold = ov.get("cold_leads", 0)
-other = ov.get("other_leads", warm + cold)
-converted = ov.get("stage_converted", 0)
-conv_rate = f"{round((converted / total) * 100, 1)}%" if total else "0%"
+refresh_secs = ui_theme.live_refresh_seconds(health, default=2)
+sheet_url = health.get("google_sheet_url") or ""
 
 hero_badges = '<span class="badge b-pos">Manual Chat Mode · Zero Auto-Replies</span>'
+if sheet_url:
+    hero_badges += '<span class="badge b-pos">Google Sheet Sync ≤ 30s</span>'
 if health.get("local_demo_mode"):
     hero_badges += '<span class="badge b-warm">Local Preview Mode</span>'
 
 ui_theme.render_hero(
     "O-Mission Crafting | SmartLead",
-    "Background WhatsApp text analysis, sentiment intelligence & Hot / Warm / Cold lead bifurcation",
+    "Real-time WhatsApp analysis, Hot / Warm / Cold bifurcation & 2-way Google Sheet sync within 30s",
     hero_badges,
 )
 
-ui_theme.render_kpi_cards(
-    [
-        {
-            "label": "Total Leads",
-            "value": total,
-            "hint": f"{converted} converted ({conv_rate})",
-            "accent": "#F59E0B",
-        },
-        {
-            "label": "Hot Leads",
-            "value": hot,
-            "hint": "Priority Follow-up track",
-            "accent": "#FB7185",
-        },
-        {
-            "label": "Other Leads (Warm + Cold)",
-            "value": other,
-            "hint": f"{warm} Warm · {cold} Cold",
-            "accent": "#38BDF8",
-        },
-        {
-            "label": "Follow-ups Due",
-            "value": ov.get("followups_due", 0),
-            "hint": "Pending or overdue outreach",
-            "accent": "#34D399",
-        },
-    ]
-)
+ctrl1, ctrl2, ctrl3 = st.columns([1.8, 1.3, 1.3])
+auto_refresh = ctrl1.toggle(f"⚡ Auto-Refresh Overview ({refresh_secs}s)", value=True, key="overview_auto_refresh")
+if ctrl2.button("🔄 Sync Two-Way with Google Sheet", width="stretch"):
+    try:
+        res = api_client.post("/integrations/sheets/sync-now", {})
+        st.success(f"Synced {res.get('rows_synced', 0)} lead(s) & {res.get('messages_synced', 0)} message(s) ({res.get('status')}).")
+    except Exception as exc:
+        st.warning(f"Sync check: {exc}")
+if sheet_url:
+    ctrl3.link_button("📊 Open Google Sheet", sheet_url, width="stretch")
 
-col_left, col_right = st.columns(2, gap="large")
 
-with col_left:
-    st.markdown('<div class="panel-card"><div class="panel-title">Lead Classification (Bifurcation)</div></div>', unsafe_allow_html=True)
-    class_df = pd.DataFrame(
+def _render_overview_live() -> None:
+    try:
+        summary = api_client.get("/analytics/summary")
+        leads = api_client.get("/leads").get("items", [])
+        sheet_st = api_client.get("/integrations/sheets/status")
+    except Exception as exc:
+        st.error(f"Could not refresh dashboard metrics: {exc}")
+        return
+
+    ov = summary.get("overview", {})
+    total = ov.get("total_leads", 0)
+    hot = ov.get("hot_leads", 0)
+    warm = ov.get("warm_leads", 0)
+    cold = ov.get("cold_leads", 0)
+    other = ov.get("other_leads", warm + cold)
+    converted = ov.get("stage_converted", 0)
+    conv_rate = f"{round((converted / total) * 100, 1)}%" if total else "0%"
+
+    last_state = sheet_st.get("last_sync_state") or {}
+    speed_txt = ui_theme.format_analysis_speed_line(health, sheet_st.get("last_analysis_metrics"))
+    st.caption(
+        f"{speed_txt} · Website Refresh: **{refresh_secs}s** · "
+        f"Google Sheet (`{sheet_st.get('lead_tab', 'WhatsAppLeads')}`) Synced: `{last_state.get('last_synced_at') or 'Live'} `"
+    )
+
+    ui_theme.render_kpi_cards(
         [
-            {"Category": "Hot", "Leads": hot, "Action": "Priority Follow-up"},
-            {"Category": "Warm", "Leads": warm, "Action": "Regular Follow-up"},
-            {"Category": "Cold", "Leads": cold, "Action": "Long-Term Nurturing"},
+            {
+                "label": "Total Leads",
+                "value": total,
+                "hint": f"{converted} converted ({conv_rate})",
+                "accent": "#F59E0B",
+            },
+            {
+                "label": "Hot Leads",
+                "value": hot,
+                "hint": "Priority Follow-up track",
+                "accent": "#FB7185",
+            },
+            {
+                "label": "Other Leads (Warm + Cold)",
+                "value": other,
+                "hint": f"{warm} Warm · {cold} Cold",
+                "accent": "#38BDF8",
+            },
+            {
+                "label": "Follow-ups Due",
+                "value": ov.get("followups_due", 0),
+                "hint": "Pending or overdue outreach",
+                "accent": "#34D399",
+            },
         ]
     )
-    donut = (
-        alt.Chart(class_df)
-        .mark_arc(innerRadius=62, outerRadius=105, cornerRadius=6, padAngle=0.03)
-        .encode(
-            theta=alt.Theta("Leads:Q"),
-            color=alt.Color(
-                "Category:N",
-                scale=alt.Scale(
-                    domain=["Hot", "Warm", "Cold"],
-                    range=["#FB7185", "#FBBF24", "#38BDF8"],
-                ),
-                legend=alt.Legend(orient="bottom", title=None, labelColor="#CBD5E1"),
-            ),
-            tooltip=["Category", "Leads", "Action"],
-        )
-        .properties(height=250)
-        .configure_view(strokeWidth=0)
-    )
-    st.altair_chart(donut, width="stretch")
-    st.dataframe(class_df, width="stretch", hide_index=True)
 
-with col_right:
-    st.markdown('<div class="panel-card"><div class="panel-title">Conversion Funnel</div></div>', unsafe_allow_html=True)
-    conv_df = pd.DataFrame(
-        [
-            {"Stage": "Interested", "Leads": ov.get("stage_interested", 0)},
-            {"Stage": "Negotiating", "Leads": ov.get("stage_negotiating", 0)},
-            {"Stage": "Converted", "Leads": ov.get("stage_converted", 0)},
-            {"Stage": "Lost", "Leads": ov.get("stage_lost", 0)},
-        ]
-    )
-    funnel = (
-        alt.Chart(conv_df)
-        .mark_bar(cornerRadiusEnd=8, height=30)
-        .encode(
-            x=alt.X("Leads:Q", title=None, axis=alt.Axis(gridColor="#1E293B", labelColor="#94A3B8")),
-            y=alt.Y(
-                "Stage:N",
-                sort=["Interested", "Negotiating", "Converted", "Lost"],
-                title=None,
-                axis=alt.Axis(labelColor="#E2E8F0", labelFontSize=12),
-            ),
-            color=alt.Color(
-                "Stage:N",
-                scale=alt.Scale(
-                    domain=["Interested", "Negotiating", "Converted", "Lost"],
-                    range=["#38BDF8", "#FBBF24", "#34D399", "#F87171"],
-                ),
-                legend=None,
-            ),
-            tooltip=["Stage", "Leads"],
-        )
-        .properties(height=250)
-        .configure_view(strokeWidth=0)
-    )
-    st.altair_chart(funnel, width="stretch")
-    st.dataframe(conv_df, width="stretch", hide_index=True)
+    col_left, col_right = st.columns(2, gap="large")
 
-st.divider()
-st.subheader("🔥 Priority Hot Leads")
-hot_list = [l for l in leads if l.get("score") == "Hot"]
-if hot_list:
-    for lead in hot_list:
-        ui_theme.render_lead_card(lead)
+    with col_left:
+        st.markdown('<div class="panel-card"><div class="panel-title">Lead Classification (Bifurcation)</div></div>', unsafe_allow_html=True)
+        class_df = pd.DataFrame(
+            [
+                {"Category": "Hot", "Leads": hot, "Action": "Priority Follow-up"},
+                {"Category": "Warm", "Leads": warm, "Action": "Regular Follow-up"},
+                {"Category": "Cold", "Leads": cold, "Action": "Long-Term Nurturing"},
+            ]
+        )
+        donut = (
+            alt.Chart(class_df)
+            .mark_arc(innerRadius=62, outerRadius=105, cornerRadius=6, padAngle=0.03)
+            .encode(
+                theta=alt.Theta("Leads:Q"),
+                color=alt.Color(
+                    "Category:N",
+                    scale=alt.Scale(
+                        domain=["Hot", "Warm", "Cold"],
+                        range=["#FB7185", "#FBBF24", "#38BDF8"],
+                    ),
+                    legend=alt.Legend(orient="bottom", title=None, labelColor="#CBD5E1"),
+                ),
+                tooltip=["Category", "Leads", "Action"],
+            )
+            .properties(height=250)
+            .configure_view(strokeWidth=0)
+        )
+        st.altair_chart(donut, width="stretch")
+        st.dataframe(class_df, width="stretch", hide_index=True)
+
+    with col_right:
+        st.markdown('<div class="panel-card"><div class="panel-title">Conversion Funnel</div></div>', unsafe_allow_html=True)
+        conv_df = pd.DataFrame(
+            [
+                {"Stage": "Interested", "Leads": ov.get("stage_interested", 0)},
+                {"Stage": "Negotiating", "Leads": ov.get("stage_negotiating", 0)},
+                {"Stage": "Converted", "Leads": ov.get("stage_converted", 0)},
+                {"Stage": "Lost", "Leads": ov.get("stage_lost", 0)},
+            ]
+        )
+        funnel = (
+            alt.Chart(conv_df)
+            .mark_bar(cornerRadiusEnd=8, height=30)
+            .encode(
+                x=alt.X("Leads:Q", title=None, axis=alt.Axis(gridColor="#1E293B", labelColor="#94A3B8")),
+                y=alt.Y(
+                    "Stage:N",
+                    sort=["Interested", "Negotiating", "Converted", "Lost"],
+                    title=None,
+                    axis=alt.Axis(labelColor="#E2E8F0", labelFontSize=12),
+                ),
+                color=alt.Color(
+                    "Stage:N",
+                    scale=alt.Scale(
+                        domain=["Interested", "Negotiating", "Converted", "Lost"],
+                        range=["#38BDF8", "#FBBF24", "#34D399", "#F87171"],
+                    ),
+                    legend=None,
+                ),
+                tooltip=["Stage", "Leads"],
+            )
+            .properties(height=250)
+            .configure_view(strokeWidth=0)
+        )
+        st.altair_chart(funnel, width="stretch")
+        st.dataframe(conv_df, width="stretch", hide_index=True)
+
+    st.divider()
+    st.subheader("🔥 Priority Hot Leads")
+    hot_list = [l for l in leads if l.get("score") == "Hot"]
+    if hot_list:
+        for lead in hot_list:
+            ui_theme.render_lead_card(lead)
+    else:
+        st.info("No Hot leads yet.")
+
+
+if auto_refresh and hasattr(st, "fragment"):
+    @st.fragment(run_every=refresh_secs)
+    def _auto_overview_fragment() -> None:
+        _render_overview_live()
+
+    _auto_overview_fragment()
 else:
-    st.info("No Hot leads yet.")
+    _render_overview_live()

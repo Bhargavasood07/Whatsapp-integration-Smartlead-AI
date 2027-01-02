@@ -10,6 +10,9 @@ from fastapi.responses import PlainTextResponse
 
 from app.config import settings
 from app.db import pool
+from app.services.openwa import extract_phone_from_openwa
+from app.services.openwa_sync import choose_best_customer_name, resolve_openwa_identity
+from app.services.sheets import fast_inline_ingest_message
 from app.services.whapi import extract_phone_from_whapi
 
 logger = logging.getLogger(__name__)
@@ -449,3 +452,215 @@ async def receive_whapi_webhook(
         queued += 1
 
     return {"status": "ok", "events_queued": queued, "ignored_groups": ignored_groups}
+
+
+def verify_openwa_signature(raw_body: bytes, signature: str | None, secret: str) -> bool:
+    """Verify OpenWA `X-OpenWA-Signature: sha256=<hex>` HMAC over raw JSON body bytes."""
+    if not secret:
+        return True
+    if not signature:
+        return False
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature.strip(), expected)
+
+
+def _normalize_openwa_delivery(delivery: dict) -> dict | None:
+    """Convert an OpenWA webhook delivery (`message.received` / `message.sent`) into a SmartLead event."""
+    if not isinstance(delivery, dict):
+        return None
+    event_name = str(delivery.get("event") or "message.received").strip().lower()
+    if event_name not in ("message.received", "message.sent"):
+        return None
+
+    data = delivery.get("data") if isinstance(delivery.get("data"), dict) else delivery
+    chat_id = str(data.get("chatId") or data.get("chat_id") or "")
+    from_raw = str(data.get("from") or "")
+    if (
+        data.get("isGroup")
+        or data.get("isStatusBroadcast")
+        or any(s in chat_id or s in from_raw for s in ("@g.us", "@broadcast", "@newsletter"))
+    ):
+        return None
+
+    from_me = (event_name == "message.sent") or bool(data.get("fromMe"))
+    msg_id = str(data.get("id") or delivery.get("idempotencyKey") or f"openwa_{uuid.uuid4().hex[:12]}")
+    raw_type = str(data.get("type") or "text").lower()
+    norm_type = "audio" if raw_type in ("voice", "ptt") else raw_type
+    body_text = str(data.get("body") or "")
+
+    payload_body: dict[str, object] = {
+        "id": msg_id,
+        "type": norm_type if norm_type in ("text", "image", "document", "video", "audio") else "text",
+        "text": {"body": body_text},
+        "timestamp": data.get("timestamp") or delivery.get("timestamp"),
+    }
+    if norm_type in ("image", "document", "video"):
+        payload_body[norm_type] = {"caption": body_text}
+
+    sender_phone = data.get("senderPhone")
+    if from_me:
+        to_phone = extract_phone_from_openwa(chat_id or str(data.get("to") or ""), sender_phone)
+        if not to_phone:
+            return None
+        payload_body["to"] = to_phone
+        if settings.wa_business_number:
+            payload_body["from"] = settings.wa_business_number
+        return {
+            "id": f"openwa:{msg_id}",
+            "type": "whatsapp.smb.message.echoes",
+            "source_provider": "openwa",
+            "whatsappSmbMessageEcho": payload_body,
+        }
+
+    from_phone = extract_phone_from_openwa(from_raw or chat_id, sender_phone)
+    if not from_phone:
+        return None
+    contact_obj = data.get("contact") if isinstance(data.get("contact"), dict) else {}
+    sender_name = choose_best_customer_name(
+        contact_obj.get("name"),
+        contact_obj.get("shortName"),
+        contact_obj.get("pushName"),
+        data.get("pushName"),
+        data.get("notifyName"),
+        data.get("chatName"),
+        phone=from_phone,
+    )
+    payload_body["from"] = from_phone
+    payload_body["customerProfile"] = {"name": sender_name}
+    return {
+        "id": f"openwa:{msg_id}",
+        "type": "whatsapp.inbound_message.received",
+        "source_provider": "openwa",
+        "whatsappInboundMessage": payload_body,
+    }
+
+
+async def _enrich_openwa_delivery(delivery: dict) -> tuple[dict, str | None]:
+    """Resolve OpenWA `@lid` numbers & true customer names (excluding owner pushName on `fromMe`)."""
+    event_name = str(delivery.get("event") or "message.received").strip().lower()
+    if event_name not in ("message.received", "message.sent"):
+        return delivery, None
+
+    raw_data = delivery.get("data") if isinstance(delivery.get("data"), dict) else delivery
+    data = dict(raw_data)
+    from_me = (event_name == "message.sent") or bool(data.get("fromMe"))
+    chat_id = str(data.get("chatId") or data.get("chat_id") or "")
+    from_raw = str(data.get("from") or "")
+    to_raw = str(data.get("to") or "")
+    lookup_jid = (chat_id or to_raw) if from_me else (from_raw or chat_id)
+    contact_obj = data.get("contact") if isinstance(data.get("contact"), dict) else {}
+    name_hint = (
+        None
+        if from_me
+        else (
+            contact_obj.get("name")
+            or contact_obj.get("pushName")
+            or data.get("pushName")
+            or data.get("notifyName")
+        )
+    )
+    ident = await resolve_openwa_identity(
+        lookup_jid,
+        session_id=str(delivery.get("sessionId") or "") or None,
+        phone_hint=str(data.get("senderPhone") or "") or None,
+        name_hint=str(name_hint) if name_hint else None,
+        chat_name_hint=str(data.get("chatName") or "") or None,
+        is_outbound=from_me,
+    )
+    resolved_phone = str(ident.get("phone") or "").strip()
+    resolved_name = ident.get("name")
+    if resolved_phone.startswith("+") and not str(data.get("senderPhone") or "").strip():
+        data["senderPhone"] = resolved_phone
+
+    if from_me:
+        data["contact"] = {"name": resolved_name} if resolved_name else {}
+        data.pop("pushName", None)
+        data.pop("notifyName", None)
+    elif resolved_name:
+        data["contact"] = {**contact_obj, "name": resolved_name}
+
+    enriched = {**delivery, "data": data} if isinstance(delivery.get("data"), dict) else data
+    return enriched, resolved_name
+
+
+@router.post("/webhooks/openwa")
+async def receive_openwa_webhook(
+    request: Request,
+    x_openwa_signature: str | None = Header(default=None),
+    secret: str | None = Query(default=None),
+) -> dict[str, object]:
+    """Receive self-hosted OpenWA webhooks (`message.received`, `message.sent`, `session.status`)."""
+    raw_body = await request.body()
+    if settings.openwa_webhook_secret:
+        sig_ok = verify_openwa_signature(raw_body, x_openwa_signature, settings.openwa_webhook_secret)
+        query_ok = bool(secret and hmac.compare_digest(secret.strip(), settings.openwa_webhook_secret))
+        if not sig_ok and not query_ok:
+            logger.warning("Rejected OpenWA webhook with invalid signature")
+            raise HTTPException(status_code=401, detail="Invalid OpenWA signature")
+
+    try:
+        delivery = json.loads(raw_body or b"{}")
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    if not isinstance(delivery, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    data = delivery.get("data") if isinstance(delivery.get("data"), dict) else delivery
+    if data.get("isGroup") or data.get("isStatusBroadcast") or any(
+        s in str(data.get("chatId") or "") or s in str(data.get("from") or "")
+        for s in ("@g.us", "@broadcast", "@newsletter")
+    ):
+        return {"status": "ok", "events_queued": 0, "ignored_groups": 1}
+
+    delivery, resolved_name = await _enrich_openwa_delivery(delivery)
+    normalized = _normalize_openwa_delivery(delivery)
+    if not normalized:
+        return {"status": "ok", "events_queued": 0, "ignored_groups": 0}
+
+    if resolved_name and isinstance(normalized.get("whatsappSmbMessageEcho"), dict):
+        normalized["whatsappSmbMessageEcho"]["customerProfile"] = {"name": resolved_name}
+    if normalized.get("source_provider") == "openwa":
+        # Preserve raw JID/lid hint so worker can also re-home any legacy lid contacts
+        raw_d = delivery.get("data") if isinstance(delivery.get("data"), dict) else delivery
+        normalized["openwa_chat_id"] = str(raw_d.get("chatId") or raw_d.get("from") or raw_d.get("to") or "")
+
+    if _single_user_lock_active() and not is_target_lead(normalized):
+        return {"status": "ok", "events_queued": 0, "ignored_groups": 0}
+
+    analysis_ms: float | None = None
+    if pool.is_open and normalized["type"] in ("whatsapp.inbound_message.received", "whatsapp.smb.message.echoes"):
+        try:
+            is_echo = normalized["type"] == "whatsapp.smb.message.echoes"
+            msg_obj = normalized.get("whatsappSmbMessageEcho" if is_echo else "whatsappInboundMessage") or {}
+            msg_phone = str(msg_obj.get("to" if is_echo else "from") or "").strip()
+            msg_text = str((msg_obj.get("text") or {}).get("body") or "")
+            if not msg_text and isinstance(msg_obj.get(str(msg_obj.get("type") or "")), dict):
+                msg_text = str(msg_obj[str(msg_obj["type"])].get("caption") or "")
+            msg_name = str((msg_obj.get("customerProfile") or {}).get("name") or "").strip() or None
+            if msg_phone:
+                async with pool.connection() as conn:
+                    analysis_ms = await fast_inline_ingest_message(
+                        conn,
+                        phone=msg_phone,
+                        name=msg_name,
+                        body=msg_text,
+                        raw_type=str(msg_obj.get("type") or "text"),
+                        direction="outbound" if is_echo else "inbound",
+                        source="echo" if is_echo else "live",
+                        wamid=str(msg_obj.get("id") or normalized["id"]),
+                        sent_at=msg_obj.get("timestamp"),
+                    )
+                    await conn.commit()
+        except Exception as exc:
+            logger.debug("Fast inline analysis skipped cleanly (%s)", type(exc).__name__)
+
+    await _enqueue_event(normalized["id"], normalized["type"], json.dumps(normalized))
+    out: dict[str, object] = {"status": "ok", "events_queued": 1, "ignored_groups": 0}
+    if analysis_ms is not None:
+        out["analysis_ms"] = analysis_ms
+    return out

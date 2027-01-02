@@ -433,11 +433,33 @@ def clean_html(raw: str) -> str:
     return "".join(line.strip() for line in raw.splitlines() if line.strip())
 
 
+def live_refresh_seconds(health: dict[str, Any] | None = None, *, default: int = 2) -> int:
+    raw = (health or {}).get("dashboard_refresh_seconds") or default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = default
+    return max(2, min(30, val))
+
+
+def format_analysis_speed_line(health: dict[str, Any] | None = None, extra_metrics: dict[str, Any] | None = None) -> str:
+    metrics = extra_metrics or (health or {}).get("last_analysis_metrics") or {}
+    ms = metrics.get("analysis_ms")
+    at = metrics.get("analyzed_at") or ""
+    if ms is not None:
+        return f"⚡ Analyzed in {ms} ms ({metrics.get('score') or '-'} · {metrics.get('phone') or '-'} @ {at})"
+    return "⚡ Sub-10ms real-time AI & rule extraction ready"
+
+
 def render_sidebar(health: dict[str, Any] | None = None) -> None:
     with st.sidebar:
         observe = (health or {}).get("observe_only_mode", True)
         auto_send = (health or {}).get("auto_send_enabled", False)
         db_ok = (health or {}).get("db", "ok") == "ok"
+        sheet_url = (health or {}).get("google_sheet_url") or ""
+        sheet_interval = int((health or {}).get("google_sheet_sync_interval_seconds") or 15)
+        sheet_auto = bool((health or {}).get("google_sheet_auto_sync_enabled", True))
+        dash_sec = live_refresh_seconds(health, default=2)
         mode_text = (
             "Listening Only"
             if observe
@@ -451,6 +473,12 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
         else:
             db_text = "PostgreSQL Connected"
 
+        sheet_line = (
+            f"📊 Google Sheet Sync ({sheet_interval}s) · UI ({dash_sec}s)"
+            if (sheet_url and sheet_auto)
+            else f"⏱️ UI Auto-Refresh ({dash_sec}s)"
+        )
+
         st.markdown(
             clean_html(
                 f"""
@@ -459,11 +487,15 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
                     <div class="brand-sub">SmartLead · WhatsApp AI</div>
                     <div class="status-pill"><span class="status-dot"></span>{esc(mode_text)}</div>
                     <div style="font-size:0.72rem;color:#94A3B8;margin-top:6px;">● {esc(db_text)}</div>
+                    <div style="font-size:0.71rem;color:#34D399;margin-top:3px;">{esc(sheet_line)}</div>
                 </div>
                 """
             ),
             unsafe_allow_html=True,
         )
+
+        if sheet_url:
+            st.link_button("📊 Open Live Google Sheet", sheet_url, width="stretch")
 
         if st.session_state.get("token"):
             owner = esc(st.session_state.get("owner_email", "owner"))
@@ -509,20 +541,37 @@ def render_kpi_cards(cards: list[dict[str, Any]]) -> None:
 
 
 def render_lead_card(lead: dict[str, Any]) -> None:
-    name = esc(lead.get("name") or lead.get("phone"))
+    client_name = esc(lead.get("client_name") or lead.get("name") or lead.get("phone"))
+    sender_name = esc(lead.get("sender_name") or lead.get("name") or "-")
     phone = esc(lead.get("phone"))
-    interest = esc(lead.get("product_interest") or "General inquiry")
+    interest = esc(lead.get("service_needed") or lead.get("product_interest") or "General inquiry")
     intent = esc(lead.get("latest_intent") or "-")
     msgs = int(lead.get("message_count") or 0)
     plan = esc(lead.get("followup_plan") or "Long-Term Nurturing")
     notes = lead.get("notes")
     notes_html = f'<div class="lead-notes">{esc(notes)}</div>' if notes else ""
     kws_html = keyword_pills(lead.get("keywords"))
+    order_specs = [
+        ("Sender", sender_name if sender_name != client_name else ""),
+        ("Qty", lead.get("quantity")),
+        ("Rate", lead.get("rate")),
+        ("Quality", lead.get("quality")),
+        ("Due", lead.get("target_date")),
+        ("Size", lead.get("order_size")),
+        ("Delivery", lead.get("delivery_through")),
+    ]
+    specs_html = " &nbsp;·&nbsp; ".join(
+        f"<strong>{label}:</strong> {esc(val)}"
+        for label, val in order_specs
+        if val and str(val).strip() not in ("", "-")
+    )
+    specs_block = f'<div class="lead-meta">{specs_html}</div>' if specs_html else ""
     insight_html = "".join(
         f'<div class="lead-meta"><strong>{label}:</strong> {esc(value)}</div>'
         for label, value in (
             ("Urgency", (lead.get("urgency") or "").title()),
             ("Insight", lead.get("insight_summary")),
+            ("Last msg", (lead.get("last_message_body") or "")[:160]),
             ("Your last reply", (lead.get("last_manual_reply") or "")[:160]),
         )
         if value
@@ -542,15 +591,16 @@ def render_lead_card(lead: dict[str, Any]) -> None:
             f"""
             <div class="lead-card">
                 <div class="lead-top">
-                    <div><span class="lead-name">{name}</span><span class="lead-phone">{phone}</span></div>
+                    <div><span class="lead-name">{client_name}</span><span class="lead-phone">{phone}</span></div>
                     <div style="display:flex;flex-wrap:wrap;gap:6px;">{badges}</div>
                 </div>
                 <div class="lead-meta">
-                    <strong>Interest:</strong> {interest} &nbsp;·&nbsp;
+                    <strong>Service:</strong> {interest} &nbsp;·&nbsp;
                     <strong>Intent:</strong> <code>{intent}</code> &nbsp;·&nbsp;
                     <strong>Msgs:</strong> {msgs} &nbsp;·&nbsp;
                     <strong>Track:</strong> {plan}
                 </div>
+                {specs_block}
                 {insight_html}
                 {kws_html}
                 {notes_html}
@@ -599,3 +649,154 @@ def render_chat_timeline(messages: list[dict[str, Any]]) -> None:
         )
     chunks.append("</div>")
     st.markdown("".join(chunks), unsafe_allow_html=True)
+
+
+def render_daily_verification_panel(api_client_mod: Any, *, key_prefix: str = "leads") -> None:
+    """Shared dashboard UI for daily Old vs New Google Sheet verification & CSV/ZIP downloads."""
+    import pandas as pd
+
+    st.divider()
+    st.subheader("📅 Daily Google Sheet Refresh & Old-vs-New Verification Downloads")
+    st.caption(
+        "Every day automatically preserves the previous verified snapshot as Old Sheet, refreshes today's New Sheet live, "
+        "computes SHA-256 integrity checksums & row deltas, and lets you download Old, New, Diff, and full ZIP verification packs."
+    )
+
+    try:
+        vdata = api_client_mod.get("/integrations/sheets/verification/status")
+    except Exception as exc:
+        st.warning(f"Daily verification service unavailable right now: {exc}")
+        return
+
+    old_snap = vdata.get("old_snapshot") or {}
+    new_snap = vdata.get("new_snapshot") or {}
+    diff = vdata.get("diff") or {}
+    old_lbl = str(old_snap.get("label") or diff.get("old_date") or "old")
+    new_lbl = str(new_snap.get("label") or diff.get("new_date") or "new")
+
+    a1, a2, a3, a4 = st.columns([1.4, 1.0, 1.0, 1.0])
+    if a1.button("🔄 Run Daily Rollover & Verify Now", key=f"{key_prefix}_run_rollover", type="primary", width="stretch"):
+        try:
+            res = api_client_mod.post("/integrations/sheets/daily-rollover?force=true&sync_google_sheet=true")
+            rdiff = res.get("diff") or {}
+            st.success(
+                f"Verified {rdiff.get('old_date')} ({rdiff.get('old_lead_count', 0)} leads) → "
+                f"{rdiff.get('new_date')} ({rdiff.get('new_lead_count', 0)} leads). "
+                f"Status: {rdiff.get('verification_status', 'VERIFIED')}"
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Daily rollover failed: {exc}")
+
+    if vdata.get("google_sheet_url"):
+        a2.link_button("📊 Open Google Sheet", vdata["google_sheet_url"], width="stretch")
+    if vdata.get("google_sheet_xlsx_export_url"):
+        a3.link_button("📥 Export Live Sheet (.xlsx)", vdata["google_sheet_xlsx_export_url"], width="stretch")
+    if vdata.get("google_sheet_csv_export_url"):
+        a4.link_button("📥 Export Live Sheet (.csv)", vdata["google_sheet_csv_export_url"], width="stretch")
+
+    render_kpi_cards(
+        [
+            {
+                "label": f"Old Sheet ({old_lbl})",
+                "value": f"{diff.get('old_lead_count', 0)} leads",
+                "hint": f"{diff.get('old_message_count', 0)} msgs · SHA {str(diff.get('old_sha256') or '')[:12]}…",
+                "accent": "#94A3B8",
+            },
+            {
+                "label": f"New Sheet ({new_lbl})",
+                "value": f"{diff.get('new_lead_count', 0)} leads",
+                "hint": f"{diff.get('new_message_count', 0)} msgs · SHA {str(diff.get('new_sha256') or '')[:12]}…",
+                "accent": "#34D399",
+            },
+            {
+                "label": "Verified Delta",
+                "value": f"+{diff.get('added_count', 0)} / {diff.get('modified_count', 0)} upd",
+                "hint": f"+{diff.get('message_delta', 0)} msgs · {diff.get('unchanged_count', 0)} unchanged",
+                "accent": "#F59E0B",
+            },
+            {
+                "label": "Audit Status",
+                "value": diff.get("verification_status", "VERIFIED"),
+                "hint": f"Tab: {vdata.get('old_tab', 'OldSheetSnapshot')}",
+                "accent": "#38BDF8",
+            },
+        ]
+    )
+
+    dl_specs = [
+        ("bundle", "leads", f"📦 Complete Verification Pack ({old_lbl} vs {new_lbl}).zip", f"SmartLead-Verification-Old-{old_lbl}_vs_New-{new_lbl}.zip", "application/zip"),
+        ("diff", "leads", f"⚖️ Old vs New Verification Diff Report ({old_lbl} vs {new_lbl}).csv", f"SmartLead-Verification-Diff-{old_lbl}_vs_{new_lbl}.csv", "text/csv"),
+        ("old", "leads", f"📜 Download Old Sheet Leads ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppLeads-{old_lbl}.csv", "text/csv"),
+        ("new", "leads", f"✨ Download New Sheet Leads ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppLeads-{new_lbl}.csv", "text/csv"),
+        ("old", "messages", f"💬 Download Old Sheet Messages ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppMessages-{old_lbl}.csv", "text/csv"),
+        ("new", "messages", f"⚡ Download New Sheet Messages ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppMessages-{new_lbl}.csv", "text/csv"),
+    ]
+
+    r1_cols = st.columns(2)
+    for idx, (which, kind, label, fname, mime) in enumerate(dl_specs[:2]):
+        try:
+            payload = api_client_mod.get_bytes("/integrations/sheets/verification/download", {"which": which, "kind": kind})
+        except Exception:
+            payload = b""
+        r1_cols[idx].download_button(
+            label=label,
+            data=payload,
+            file_name=fname,
+            mime=mime,
+            key=f"{key_prefix}_dl_{which}_{kind}",
+            disabled=not bool(payload),
+            width="stretch",
+        )
+
+    r2_cols = st.columns(4)
+    for idx, (which, kind, label, fname, mime) in enumerate(dl_specs[2:]):
+        try:
+            payload = api_client_mod.get_bytes("/integrations/sheets/verification/download", {"which": which, "kind": kind})
+        except Exception:
+            payload = b""
+        r2_cols[idx].download_button(
+            label=label,
+            data=payload,
+            file_name=fname,
+            mime=mime,
+            key=f"{key_prefix}_dl_{which}_{kind}",
+            disabled=not bool(payload),
+            width="stretch",
+        )
+
+    tab_diff, tab_old, tab_new, tab_hist = st.tabs(
+        [
+            "🔍 Old vs New Diff Report",
+            f"📜 Old Sheet ({old_lbl})",
+            f"✨ New Sheet ({new_lbl})",
+            "🗓️ Daily Verification History",
+        ]
+    )
+    with tab_diff:
+        drows = diff.get("diff_rows") or []
+        if drows:
+            st.dataframe(pd.DataFrame(drows), width="stretch", hide_index=True)
+        else:
+            st.success("Old Sheet and New Sheet are 100% identical (0 row deltas).")
+
+    with tab_old:
+        old_preview = vdata.get("old_leads_preview") or []
+        if old_preview:
+            st.dataframe(pd.DataFrame(old_preview), width="stretch", hide_index=True)
+        else:
+            st.info("No rows in Old Sheet snapshot yet.")
+
+    with tab_new:
+        new_preview = vdata.get("new_leads_preview") or []
+        if new_preview:
+            st.dataframe(pd.DataFrame(new_preview), width="stretch", hide_index=True)
+        else:
+            st.info("No rows in New Sheet snapshot yet.")
+
+    with tab_hist:
+        hist = vdata.get("history") or []
+        if hist:
+            st.dataframe(pd.DataFrame(hist), width="stretch", hide_index=True)
+        else:
+            st.info("No verification history entries yet.")

@@ -25,13 +25,22 @@ class Settings(BaseSettings):
     whapi_api_token: str = ""
     whapi_base_url: str = "https://gate.whapi.cloud"
     whapi_webhook_secret: str = ""
-    whatsapp_provider: str = "auto"  # auto | whapi | ycloud | meta
+
+    # OpenWA (rmyndharis/OpenWA Self-Hosted WhatsApp API Gateway)
+    openwa_api_key: str = ""
+    openwa_base_url: str = "http://localhost:2785"
+    openwa_session_id: str = ""
+    openwa_webhook_secret: str = ""
+
+    whatsapp_provider: str = "auto"  # auto | openwa | whapi | ycloud | meta
 
     @property
     def active_whatsapp_provider(self) -> str:
         pref = (self.whatsapp_provider or "auto").strip().lower()
-        if pref in ("whapi", "ycloud", "meta"):
+        if pref in ("openwa", "whapi", "ycloud", "meta"):
             return pref
+        if self.openwa_api_key.strip():
+            return "openwa"
         if self.whapi_api_token.strip():
             return "whapi"
         if self.ycloud_api_key.strip():
@@ -67,13 +76,24 @@ class Settings(BaseSettings):
     def supabase_admin_key(self) -> str:
         return self.supabase_secret_key or self.supabase_service_role_key
 
-    # Google Sheets CRM
+    # Google Sheets CRM & Real-Time Two-Way Auto-Sync (Primary Sheet Destination)
     google_sheet_id: str = ""
     google_service_account_file: str = "credentials/google-service-account.json"
-    google_sheet_tab: str = "Leads"
+    google_sheet_tab: str = "WhatsAppLeads"
+    google_sheet_messages_tab: str = "WhatsAppMessages"
+    google_sheet_analytics_tab: str = "AnalyticsSummary"
+    google_sheet_old_tab: str = "OldSheetSnapshot"
+    google_sheet_verification_tab: str = "VerificationHistory"
+    sheets_snapshot_dir: str = "data/sheet_snapshots"
+    google_apps_script_url: str = ""
+    google_apps_script_secret: str = ""
+    google_sheet_auto_sync_enabled: bool = True
+    google_sheet_sync_interval_seconds: int = 15
+    dashboard_refresh_seconds: int = 2
 
-    # Microsoft Excel Online (Graph API — Device Code + Optional Redirect Flow)
-    excel_sync_enabled: bool = True
+    # Microsoft Excel Online / Local Workbook (Disabled by default when Google Sheet is primary)
+    excel_sync_enabled: bool = False
+    excel_local_file_path: str = "data/WA-SmartLead-Leads.xlsx"
     excel_client_id: str = ""
     excel_tenant_id: str = "organizations"
     excel_token_encryption_key: str = ""
@@ -118,6 +138,23 @@ class Settings(BaseSettings):
         return ms_val or val or "WhatsAppMessages"
 
     @property
+    def google_sheet_url(self) -> str:
+        sid = (self.google_sheet_id or "").strip()
+        if not sid:
+            return ""
+        return f"https://docs.google.com/spreadsheets/d/{sid}/edit?gid=0#gid=0"
+
+    @property
+    def effective_sheet_sync_interval(self) -> int:
+        val = int(self.google_sheet_sync_interval_seconds or 15)
+        return max(5, min(30, val))
+
+    @property
+    def effective_dashboard_refresh_seconds(self) -> int:
+        val = int(self.dashboard_refresh_seconds or 2)
+        return max(2, min(30, val))
+
+    @property
     def excel_configured(self) -> bool:
         return bool(
             self.effective_excel_client_id
@@ -130,6 +167,7 @@ class Settings(BaseSettings):
 
     # n8n & FreeModel Workflows
     n8n_base_url: str = ""
+    n8n_public_url: str = ""
     n8n_webhook_secret: str = ""
     freemodel_execution_mode: str = "native"
     freemodel_workflow_id: str = "w0my9y5851b07p4pul"
@@ -147,7 +185,7 @@ class Settings(BaseSettings):
     # MVP default: observe_only_mode=True (manual WhatsApp chat remains manual; zero AI sending)
     observe_only_mode: bool = True
     manual_chat_only: bool = True
-    analysis_debounce_seconds: int = 30
+    analysis_debounce_seconds: int = 0
     auto_send_enabled: bool = False
     auto_send_threshold: float = 0.8
     human_pause_hours: int = 12

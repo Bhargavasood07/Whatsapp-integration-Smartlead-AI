@@ -23,10 +23,24 @@ _ENV_TO_SETTING: dict[str, str] = {
     "WHAPI_API_TOKEN": "whapi_api_token",
     "WHAPI_BASE_URL": "whapi_base_url",
     "WHAPI_WEBHOOK_SECRET": "whapi_webhook_secret",
+    "OPENWA_API_KEY": "openwa_api_key",
+    "OPENWA_BASE_URL": "openwa_base_url",
+    "OPENWA_SESSION_ID": "openwa_session_id",
+    "OPENWA_WEBHOOK_SECRET": "openwa_webhook_secret",
     "WHATSAPP_PROVIDER": "whatsapp_provider",
     "GEMINI_API_KEY": "gemini_api_key",
     "GOOGLE_SHEET_ID": "google_sheet_id",
+    "GOOGLE_SERVICE_ACCOUNT_FILE": "google_service_account_file",
+    "GOOGLE_SHEET_TAB": "google_sheet_tab",
+    "GOOGLE_SHEET_MESSAGES_TAB": "google_sheet_messages_tab",
+    "GOOGLE_SHEET_ANALYTICS_TAB": "google_sheet_analytics_tab",
+    "GOOGLE_APPS_SCRIPT_URL": "google_apps_script_url",
+    "GOOGLE_APPS_SCRIPT_SECRET": "google_apps_script_secret",
+    "GOOGLE_SHEET_AUTO_SYNC_ENABLED": "google_sheet_auto_sync_enabled",
+    "GOOGLE_SHEET_SYNC_INTERVAL_SECONDS": "google_sheet_sync_interval_seconds",
+    "DASHBOARD_REFRESH_SECONDS": "dashboard_refresh_seconds",
     "N8N_BASE_URL": "n8n_base_url",
+    "N8N_PUBLIC_URL": "n8n_public_url",
     "TARGET_LEAD_PHONE": "target_lead_phone",
     "TARGET_LEAD_NAME": "target_lead_name",
     "SINGLE_USER_LOCK_ENABLED": "single_user_lock_enabled",
@@ -37,6 +51,7 @@ _ENV_TO_SETTING: dict[str, str] = {
     "FREEMODEL_BASE_URL": "freemodel_base_url",
     "FREEMODEL_API_KEY": "freemodel_api_key",
     "EXCEL_SYNC_ENABLED": "excel_sync_enabled",
+    "EXCEL_LOCAL_FILE_PATH": "excel_local_file_path",
     "EXCEL_CLIENT_ID": "excel_client_id",
     "EXCEL_TENANT_ID": "excel_tenant_id",
     "EXCEL_TOKEN_ENCRYPTION_KEY": "excel_token_encryption_key",
@@ -50,8 +65,18 @@ _ENV_TO_SETTING: dict[str, str] = {
     "MS_EXCEL_FILE_PATH": "ms_excel_file_path",
     "MS_EXCEL_TABLE_NAME": "ms_excel_table_name",
 }
-_BOOL_ENV_KEYS = {"SINGLE_USER_LOCK_ENABLED", "MANUAL_CHAT_ONLY", "OBSERVE_ONLY_MODE", "EXCEL_SYNC_ENABLED"}
-_INT_ENV_KEYS = {"ANALYSIS_DEBOUNCE_SECONDS"}
+_BOOL_ENV_KEYS = {
+    "SINGLE_USER_LOCK_ENABLED",
+    "MANUAL_CHAT_ONLY",
+    "OBSERVE_ONLY_MODE",
+    "EXCEL_SYNC_ENABLED",
+    "GOOGLE_SHEET_AUTO_SYNC_ENABLED",
+}
+_INT_ENV_KEYS = {
+    "ANALYSIS_DEBOUNCE_SECONDS",
+    "GOOGLE_SHEET_SYNC_INTERVAL_SECONDS",
+    "DASHBOARD_REFRESH_SECONDS",
+}
 
 _last_seen_mtime_ns: int | None = None
 try:

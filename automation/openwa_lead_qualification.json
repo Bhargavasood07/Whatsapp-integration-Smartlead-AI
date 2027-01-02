@@ -1,0 +1,480 @@
+{
+  "name": "WA-SmartLead - OpenWA AI Lead Qualification",
+  "description": "Optimized OpenWA WhatsApp real-time webhook pipeline: resolves @lid contacts, filters inbound text, runs Gemini/fallback lead qualification, and syncs directly to Google Sheet CRM & SmartLead DB (zero Excel writes, echoes preserved).",
+  "nodes": [
+    {
+      "id": "0a74be2d-3e05-466a-8304-f783fbe519a0",
+      "name": "Receive OpenWA Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        288
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "openwa-lead-qualifier",
+        "authentication": "none",
+        "responseMode": "onReceived"
+      },
+      "webhookId": "945c2e23-2654-4353-8443-b16d809f89c6"
+    },
+    {
+      "id": "f8b03bea-40f1-48be-b44f-35c66abb007b",
+      "name": "Normalize OpenWA Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        416
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\n\nconst isLid = (raw) => String(raw || '').trim().toLowerCase().endsWith('@lid');\n\nconst extractPhone = (raw, senderPhone) => {\n  const spDigits = String(senderPhone || '').replace(/\\D/g, '');\n  if (spDigits.length >= 7) return '+' + spDigits;\n  const str = String(raw || '').trim();\n  if (!str) return '';\n  if (isLid(str)) return str;\n  const local = str.split('@')[0];\n  const digits = local.replace(/\\D/g, '');\n  return digits.length >= 7 ? '+' + digits : str;\n};\n\nconst isPhoneLikeName = (name, phone) => {\n  const txt = String(name || '').trim();\n  if (!txt) return true;\n  const low = txt.toLowerCase();\n  if (['-', 'unknown', 'customer', 'whatsapp customer', 'whatsapp user', 'user'].includes(low) || low.endsWith('@lid') || low.endsWith('@c.us') || low.endsWith('@g.us')) {\n    return true;\n  }\n  const stripped = txt.replace(/[+\\s\\-().]+/g, '');\n  if (/^\\d{7,}$/.test(stripped)) return true;\n  const pDigits = String(phone || '').replace(/\\D/g, '');\n  return Boolean(pDigits && stripped === pDigits);\n};\n\nconst pickBestName = (candidates, phone, ownerName) => {\n  const ownerLow = String(ownerName || '').trim().toLowerCase();\n  for (const cand of candidates) {\n    const txt = String(cand || '').replace(/\\s+/g, ' ').trim();\n    if (!txt) continue;\n    if (ownerLow && txt.toLowerCase() === ownerLow) continue;\n    if (isPhoneLikeName(txt, phone)) continue;\n    return txt;\n  }\n  return '';\n};\n\nconst extractBody = (msg) => {\n  const t = String(msg.type || 'text').toLowerCase();\n  const b = String(msg.body || '').trim();\n  if (t === 'text') return b;\n  if (t === 'image') return ('[Image] ' + b).trim();\n  if (t === 'document') return ('[Document] ' + b).trim();\n  if (t === 'video') return ('[Video] ' + b).trim();\n  if (t === 'audio' || t === 'voice' || t === 'ptt') return '[Voice/Audio note]';\n  if (t === 'location') return ('[Location] ' + b).trim();\n  if (t === 'sticker') return '[Sticker]';\n  if (t === 'contact' || t === 'vcard' || t === 'multi_vcard') return ('[Contact] ' + b).trim();\n  if (t === 'call') return '[WhatsApp Call]';\n  return b || ('[' + t + ']');\n};\n\nconst rawInput = $input.first().json;\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\nconst eventName = String(payload.event || '').toLowerCase();\nif (eventName && eventName !== 'message.received' && eventName !== 'message.sent') {\n  return [];\n}\n\nconst msg = payload.data && typeof payload.data === 'object' ? payload.data : payload;\nif (!msg || typeof msg !== 'object') return [];\n\nconst chatId = String(msg.chatId || msg.chat_id || '');\nconst fromRaw = String(msg.from || '');\nconst toRaw = String(msg.to || '');\nif (\n  msg.isGroup ||\n  msg.isStatusBroadcast ||\n  chatId.includes('@g.us') ||\n  fromRaw.includes('@g.us') ||\n  chatId.includes('@broadcast') ||\n  chatId.includes('@newsletter')\n) {\n  return [];\n}\n\nconst fromMe = eventName === 'message.sent' || Boolean(msg.fromMe);\nconst targetJid = fromMe ? (chatId || toRaw) : (fromRaw || chatId);\nconst phone = extractPhone(targetJid, msg.senderPhone);\nif (!phone) return [];\n\nconst text = extractBody(msg).trim();\nconst contactObj = msg.contact && typeof msg.contact === 'object' ? msg.contact : {};\nconst ownerPushName = fromMe ? String(contactObj.pushName || contactObj.name || msg.pushName || msg.notifyName || '').trim() : '';\nconst name = fromMe\n  ? pickBestName([msg.chatName], phone, ownerPushName)\n  : pickBestName([contactObj.name, contactObj.shortName, contactObj.pushName, msg.pushName, msg.notifyName, msg.chatName], phone, '');\nconst optedOut = /^(stop|stop all|stop messages|unsubscribe|opt\\s*out)[.!]*$/i.test(text);\n\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst openwaBase = (safeEnv('OPENWA_BASE_URL') || 'http://host.docker.internal:2785').replace(/\\/$/, '');\nconst openwaKey = safeEnv('OPENWA_API_KEY');\nconst openwaSecret = safeEnv('OPENWA_WEBHOOK_SECRET');\nconst sessionId = String(payload.sessionId || safeEnv('OPENWA_SESSION_ID') || '');\nconst geminiKey = safeEnv('GEMINI_API_KEY');\nconst geminiModel = safeEnv('GEMINI_MODEL') || 'gemini-2.5-flash';\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\nconst autoAllowed =\n  safeEnv('AUTO_SEND_ENABLED').toLowerCase() === 'true' &&\n  safeEnv('OBSERVE_ONLY_MODE').toLowerCase() !== 'true' &&\n  safeEnv('MANUAL_CHAT_ONLY').toLowerCase() !== 'true';\n\nconst canonicalEnvelope = payload.data\n  ? payload\n  : {\n      event: fromMe ? 'message.sent' : 'message.received',\n      timestamp: new Date().toISOString(),\n      sessionId,\n      data: msg,\n    };\n\nlet isoTs = new Date().toISOString();\nif (typeof msg.timestamp === 'number') {\n  const ms = msg.timestamp > 1e12 ? msg.timestamp : msg.timestamp * 1000;\n  isoTs = new Date(ms).toISOString();\n} else if (typeof msg.timestamp === 'string' && msg.timestamp) {\n  isoTs = msg.timestamp;\n}\n\nconst resolvedChatId = chatId || (phone.replace(/\\D/g, '') + '@c.us');\nconst openwaContactUrl = (openwaKey && sessionId && resolvedChatId)\n  ? (openwaBase + '/api/sessions/' + encodeURIComponent(sessionId) + '/contacts/' + encodeURIComponent(resolvedChatId))\n  : (openwaBase + '/api/health/ready');\n\nreturn [\n  {\n    json: {\n      message_id: String(msg.id || payload.idempotencyKey || ('openwa_' + Date.now())),\n      session_id: sessionId,\n      chat_id: resolvedChatId,\n      phone,\n      name,\n      owner_push_name: ownerPushName,\n      text,\n      message_type: String(msg.type || 'text').toLowerCase(),\n      from_me: fromMe,\n      opted_out: optedOut,\n      timestamp: isoTs,\n      raw_openwa_payload: canonicalEnvelope,\n      smartlead_webhook_url: smartleadBase + '/webhooks/openwa' + (openwaSecret ? ('?secret=' + encodeURIComponent(openwaSecret)) : ''),\n      openwa_contact_url: openwaContactUrl,\n      openwa_send_url: sessionId ? (openwaBase + '/api/sessions/' + encodeURIComponent(sessionId) + '/messages/send-text') : '',\n      openwa_api_key: openwaKey,\n      gemini_api_key: geminiKey,\n      gemini_model: geminiModel,\n      n8n_secret: n8nSecret,\n      auto_send_allowed_env: autoAllowed,\n    },\n  },\n];"
+      }
+    },
+    {
+      "id": "afea90a7-b198-4645-ab62-22f42be65f28",
+      "name": "Sync Echo or Opt-Out to SmartLead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        496,
+        416
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Normalize OpenWA Event').item.json.smartlead_webhook_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => {\n  const n = $('Normalize OpenWA Event').item.json;\n  const c = ($('Resolve OpenWA Contact').item && $('Resolve OpenWA Contact').item.json) || {};\n  const base = JSON.parse(JSON.stringify(n.raw_openwa_payload));\n  const d = (base && typeof base.data === 'object' && base.data) ? base.data : base;\n  const candDigits = String(c.number || (c.id && !String(c.id).endsWith('@lid') ? String(c.id).split('@')[0] : '') || '').replace(/\\D/g, '');\n  if (candDigits.length >= 7 && !d.senderPhone) d.senderPhone = candDigits;\n  if (n.from_me) {\n    delete d.pushName; delete d.notifyName;\n    if (c && (c.name || c.pushName || c.shortName)) {\n      d.contact = { name: c.name || '', pushName: c.pushName || '', shortName: c.shortName || '' };\n    } else {\n      delete d.contact;\n    }\n  } else if (c && (c.name || c.pushName || c.shortName)) {\n    d.contact = { ...(d.contact || {}), name: c.name || (d.contact && d.contact.name), pushName: c.pushName || (d.contact && d.contact.pushName), shortName: c.shortName };\n  }\n  return JSON.stringify(base);\n})() }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "1c3bc2d8-3344-42ff-b641-056f85ea2191",
+      "name": "Filter Inbound Lead Text",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        752,
+        288
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "openwa-inbound-check",
+              "leftValue": "={{ !$('Normalize OpenWA Event').item.json.from_me && !$('Normalize OpenWA Event').item.json.opted_out && $('Normalize OpenWA Event').item.json.text.length > 0 }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "573bcecd-c693-4731-9d45-dfc39b844bc3",
+      "name": "Check Gemini API Key",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1024,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "openwa-has-gemini",
+              "leftValue": "={{ $('Normalize OpenWA Event').item.json.gemini_api_key.length > 0 }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "29044da2-d5c9-4c15-9a99-f35604d21281",
+      "name": "Classify Lead with Gemini",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1248,
+        320
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/{{ $('Normalize OpenWA Event').item.json.gemini_model }}:generateContent",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $('Normalize OpenWA Event').item.json.gemini_api_key }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => {\n  const n = $('Normalize OpenWA Event').item.json;\n  const c = ($('Resolve OpenWA Contact').item && $('Resolve OpenWA Contact').item.json) || {};\n  const numDigits = String(c.number || (c.id && !String(c.id).endsWith('@lid') ? String(c.id).split('@')[0] : '') || '').replace(/\\D/g, '');\n  const realPhone = numDigits.length >= 7 ? ('+' + numDigits) : n.phone;\n  const isPhLike = (v) => { const s = String(v || '').trim(); if (!s) return true; const st = s.replace(/[+\\s\\-().]+/g, ''); return /^\\d{7,}$/.test(st) || s.endsWith('@lid') || s.endsWith('@c.us'); };\n  const realName = [c.name, c.shortName, c.pushName, c.verifiedName, n.name].find((v) => !isPhLike(v)) || realPhone;\n  return JSON.stringify({\n    contents: [{ parts: [{ text: 'You are the WhatsApp lead qualification analyst for O-Mission Crafting (custom gift boxes & hampers). Analyze this WhatsApp message and return ONLY JSON with keys: score (Hot|Warm|Cold), intent (faq|hours|shipping|catalog|greeting|pricing|quote|custom_order|payment|complaint|human_request|other), sentiment (positive|neutral|negative|urgent), client_name (string or null), sender_name (string or null), order_quantity (string or null), rate (string or null), quality (string or null), time_due (string or null), order_size (string or null), service_needed (string), delivery_through (string or null), product_interest (string), quantity (string or null), target_date (string or null), keywords (array of 2-5 strings), summary (1 short sentence), needs_human (boolean), reply_message (concise helpful reply without inventing prices or dates). Message from ' + realName + ' (' + realPhone + '): ' + n.text }] }],\n    generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }\n  });\n})() }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "d7ba0bea-35da-41c3-933d-1ea445cd44c4",
+      "name": "Score Lead Hot Warm Cold",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const normItems = $('Normalize OpenWA Event').all();\nlet contactItems = [];\ntry {\n  contactItems = $('Resolve OpenWA Contact').all();\n} catch (e) {\n  contactItems = [];\n}\nconst inItems = $input.all();\n\nconst isPhoneLike = (val, phone) => {\n  const txt = String(val || '').trim();\n  if (!txt) return true;\n  const low = txt.toLowerCase();\n  if (['-', 'unknown', 'customer', 'whatsapp customer', 'whatsapp user', 'user'].includes(low) || low.endsWith('@lid') || low.endsWith('@c.us') || low.endsWith('@g.us')) {\n    return true;\n  }\n  const stripped = txt.replace(/[+\\s\\-().]+/g, '');\n  if (/^\\d{7,}$/.test(stripped)) return true;\n  const pDigits = String(phone || '').replace(/\\D/g, '');\n  return Boolean(pDigits && stripped === pDigits);\n};\n\nconst pickBestName = (candidates, phone, ownerName) => {\n  const ownerLow = String(ownerName || '').trim().toLowerCase();\n  for (const cand of candidates) {\n    const txt = String(cand || '').replace(/\\s+/g, ' ').trim();\n    if (!txt) continue;\n    if (ownerLow && txt.toLowerCase() === ownerLow) continue;\n    if (isPhoneLike(txt, phone)) continue;\n    return txt;\n  }\n  return '';\n};\n\nconst deterministicQualify = (name, text) => {\n  const raw = String(text || '').trim();\n  const lower = raw.toLowerCase();\n\n  const qtyMatch = raw.match(/\\b(\\d+(?:,\\d{3})?)\\s+(?:[a-zA-Z-]+\\s+){0,6}(boxes|hampers|units|pcs|pieces|sets|packs|cartons|kits|kg|kgs|grams|g|items)\\b/i);\n  const altQty = raw.match(/\\b(?:qty|quantity|order\\s+(?:of|for)|need)\\s*[:=-]?\\s*(\\d{1,6})\\b(?!\\s*(?:\u20b9|rs\\.?|inr|\\$|usd|eur|\\/|-))/i);\n  const qtyDigits = qtyMatch ? qtyMatch[1].replace(/,/g, '') : (altQty ? altQty[1] : null);\n  const order_quantity = qtyMatch ? (qtyMatch[1] + ' ' + qtyMatch[2].toLowerCase()) : (altQty ? altQty[1] : null);\n\n  const rateMatch = raw.match(/(?:(?:\u20b9|\\$)\\s*\\d[\\d,]*(?:\\.\\d+)?(?:\\s*(?:\\/|per)\\s*[a-zA-Z]+)?|\\b(?:rs\\.?|inr|usd|eur)\\s*\\d[\\d,]*(?:\\.\\d+)?(?:\\s*(?:\\/|per)\\s*[a-zA-Z]+)?|\\b\\d[\\d,]*(?:\\.\\d+)?\\s*(?:\\/|per)\\s*(?:box|hamper|pc|piece|unit|set|pack|kg|item)\\b|\\b(?:rate|price|budget|quote)\\s*(?:is|of|around|under|at|:)?\\s*(?:\u20b9|\\$|\\b(?:rs\\.?|inr|usd)\\b)?\\s*\\d[\\d,]*k?\\b)/i);\n  const rate = rateMatch ? rateMatch[0].replace(/\\s+/g, ' ').trim() : null;\n\n  const qualityTerms = [\n    ['premium', 'Premium'], ['luxury', 'Luxury'], ['gold foil', 'Gold Foil'], ['foil', 'Foil Finish'],\n    ['rigid', 'Rigid Board'], ['velvet', 'Velvet Finish'], ['matte', 'Matte Finish'], ['glossy', 'Glossy Finish'],\n    ['magnetic', 'Magnetic Lid'], ['wooden', 'Wooden'], ['acrylic', 'Acrylic'], ['mdf', 'MDF'],\n    ['kraft', 'Kraft'], ['eco', 'Eco-Friendly'], ['standard', 'Standard'], ['custom', 'Customised'],\n  ];\n  const qualityHits = qualityTerms.filter(([k]) => lower.includes(k)).map(([, label]) => label);\n  const quality = qualityHits.length ? qualityHits.slice(0, 3).join(', ') : null;\n\n  const dueMatch = raw.match(/\\b(\\d{1,2}(?:st|nd|rd|th)?\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\\s+\\d{4})?|\\d{1,2}[\\/-]\\d{1,2}(?:[\\/-]\\d{2,4})?|(?:next|this)\\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month)|(?:by\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|eod)|within\\s+\\d+\\s*(?:days?|hours?|weeks?))\\b/i);\n  const time_due = dueMatch ? dueMatch[1].replace(/^by\\s+/i, '').trim() : null;\n\n  const dimMatch = raw.match(/\\b(\\d+(?:\\.\\d+)?\\s*[x\u00d7*]\\s*\\d+(?:\\.\\d+)?(?:\\s*[x\u00d7*]\\s*\\d+(?:\\.\\d+)?)?\\s*(?:inch|inches|in|cm|mm|ft)?)\\b/i);\n  const qtyNum = qtyDigits ? Number(qtyDigits) : NaN;\n  let tier = '';\n  if (!Number.isNaN(qtyNum)) {\n    if (qtyNum >= 100) tier = 'Bulk (' + qtyNum + ' units)';\n    else if (qtyNum >= 50) tier = 'Large (' + qtyNum + ' units)';\n    else if (qtyNum >= 15) tier = 'Medium (' + qtyNum + ' units)';\n    else tier = 'Small (' + qtyNum + ' units)';\n  }\n  const order_size = [dimMatch ? dimMatch[1].trim() : '', tier].filter(Boolean).join(' \u00b7 ') || null;\n\n  const deliveryMap = [\n    [/\\bblue\\s*dart\\b/i, 'BlueDart Courier'],\n    [/\\bdtdc\\b/i, 'DTDC Courier'],\n    [/\\bdelhivery\\b/i, 'Delhivery'],\n    [/\\bshiprocket\\b/i, 'Shiprocket'],\n    [/\\bporter\\b/i, 'Porter Local Delivery'],\n    [/\\bdunzo\\b/i, 'Dunzo Local'],\n    [/\\bspeed\\s*post\\b/i, 'India Speed Post'],\n    [/\\bfedex\\b/i, 'FedEx Express'],\n    [/\\bdhl\\b/i, 'DHL Express'],\n    [/\\bself[\\s-]*pickup\\b/i, 'Self Pickup'],\n    [/\\bpickup\\b/i, 'Self Pickup'],\n    [/\\bair\\b/i, 'Air Express Courier'],\n    [/\\bcourier\\b/i, 'Courier Partner'],\n    [/\\bdeliver(?:y|ies|ed)?\\b/i, 'Courier / Doorstep Delivery'],\n    [/\\bship(?:ping|ped)?\\b/i, 'Courier Shipping'],\n  ];\n  const dlvHit = deliveryMap.find(([re]) => re.test(lower));\n  const delivery_through = dlvHit ? dlvHit[1] : null;\n\n  const clientMatch = raw.match(/\\b(?:client|company|for client|on behalf of|customer)\\s*[:=-]?\\s*([A-Z][A-Za-z0-9 .&'-]{1,40})|\\bfor\\s+([A-Z][A-Za-z0-9&'.-]+(?:\\s+[A-Z][A-Za-z0-9&'.-]+){0,2})(?=\\s+(?:at|due|via|on|by|with|in|@)\\b|[,.]|$)/);\n  const candClient = clientMatch ? String(clientMatch[1] || clientMatch[2] || '').trim() : '';\n  const nonNames = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday','tomorrow','today','next','this'];\n  const client_name = (candClient && !nonNames.includes(candClient.split(/\\s+/)[0].toLowerCase())) ? candClient : (name || 'Customer');\n\n  const isComplaint = /(refund|damaged|complaint|broken|cracked)/.test(lower);\n  const isHuman = /(human|person|agent|call me)/.test(lower);\n  const isOrder = /(want to order|place order|place an order|book now|how to pay|upi|gpay|phonepe|confirm order|order)/.test(lower);\n  const isPrice = /(price|cost|rate|quote|quotation|discount|bulk|moq|custom|budget|enquiry|inquiry|query|\u092a\u094d\u0930\u093f\u0902\u091f|\u091f\u0940-\u0936\u0930\u094d\u091f|\u091f\u0940\u0936\u0930\u094d\u091f)/.test(lower);\n  const isFaq = /(hours|timing|open|deliver|delivery|ship|catalog)/.test(lower);\n\n  let score = 'Cold';\n  if (isOrder || (order_quantity && time_due) || /(urgent|asap)/.test(lower)) {\n    score = 'Hot';\n  } else if (isPrice || isComplaint || isHuman || order_quantity || rate || quality) {\n    score = 'Warm';\n  }\n\n  let intent = 'greeting';\n  let sentiment = 'neutral';\n  let needs_human = false;\n  let reply_message = 'Hello ' + (name || 'there') + '! Thanks for messaging O-Mission Crafting. Let us know what boxes or hampers you are looking for!';\n\n  if (isComplaint) {\n    intent = 'complaint'; sentiment = 'negative'; needs_human = true;\n    reply_message = 'We are sorry to hear about this issue. Our owner is reviewing your message personally and will respond shortly.';\n  } else if (isHuman) {\n    intent = 'human_request'; sentiment = 'urgent'; needs_human = true;\n    reply_message = 'Sure! Connecting you directly with our team now.';\n  } else if (isOrder) {\n    intent = lower.includes('custom') ? 'custom_order' : 'payment';\n    sentiment = time_due ? 'urgent' : 'positive';\n    needs_human = true;\n    reply_message = 'Thank you for choosing O-Mission Crafting! We noted your order request and our owner will confirm pricing & availability shortly.';\n  } else if (isPrice) {\n    intent = 'pricing'; sentiment = 'positive'; needs_human = true;\n    reply_message = 'Thanks for contacting O-Mission Crafting! Please share your quantity and occasion so our team can send an accurate quote.';\n  } else if (isFaq) {\n    intent = lower.includes('hour') || lower.includes('open') ? 'hours' : (lower.includes('deliver') || lower.includes('ship') ? 'shipping' : 'catalog');\n    sentiment = 'positive';\n    reply_message = 'Welcome to O-Mission Crafting! We craft custom gift hampers & boxes with pan-India shipping. Reply with human anytime to reach our team.';\n  }\n\n  const inqMatch = raw.match(/\\b(?:enquir(?:y|ies)|inquir(?:y|ies)|query|interested\\s+in)\\s+(?:about|for|of|on)?\\s*(?:the\\s+)?([a-zA-Z][a-zA-Z0-9 &-]{2,30})/i);\n  let service_needed = 'Custom Gifting & Packaging';\n  if (/(t-shirt|tshirt|\u091f\u0940-\u0936\u0930\u094d\u091f|\u091f\u0940\u0936\u0930\u094d\u091f|\u0936\u0930\u094d\u091f|shirt|uniform|\u0938\u094d\u091f\u093e\u092b)/.test(lower)) {\n    service_needed = /(print|printing|\u092a\u094d\u0930\u093f\u0902\u091f|logo|custom|\u0938\u094d\u091f\u093e\u092b|staff|business|team|\u091f\u0940\u092e)/.test(lower) ? 'Custom T-Shirt & Apparel Printing' : 'Custom Apparel & Merchandise';\n  }\n  else if (lower.includes('wedding') && lower.includes('hamper')) service_needed = 'Custom Wedding Gift Hampers';\n  else if (lower.includes('corporate')) service_needed = 'Corporate Gifting & Hampers';\n  else if (lower.includes('hamper')) service_needed = 'Custom Gift Hampers';\n  else if (lower.includes('box') || lower.includes('packaging')) service_needed = 'Custom Gift Boxes & Packaging';\n  else if (inqMatch) service_needed = 'Product Enquiry (' + inqMatch[1].replace(/[?.!,]+$/g, '').trim() + ')';\n\n  const keywords = ['gift box', 'hampers', 'custom', 'wedding', 'corporate', 'bulk', 'price', 'quote', 'order', 'delivery']\n    .filter(k => lower.includes(k))\n    .slice(0, 5);\n  return {\n    score,\n    intent,\n    sentiment,\n    client_name,\n    sender_name: name || 'Customer',\n    order_quantity,\n    rate,\n    quality,\n    time_due,\n    order_size,\n    service_needed,\n    delivery_through,\n    product_interest: service_needed,\n    quantity: order_quantity,\n    target_date: time_due,\n    keywords: keywords.length ? keywords : ['whatsapp', 'inquiry'],\n    summary: score + ' lead (' + service_needed + ') from WhatsApp message.',\n    needs_human,\n    reply_message,\n    analysis_source: 'deterministic_fallback',\n  };\n};\n\nreturn inItems.map((item, idx) => {\n  const norm = (normItems[idx] && normItems[idx].json) || (normItems[0] && normItems[0].json) || {};\n  const resolvedContact = (contactItems[idx] && contactItems[idx].json) || (contactItems[0] && contactItems[0].json) || {};\n  const numDigits = String(\n    resolvedContact.number ||\n    (resolvedContact.id && !String(resolvedContact.id).endsWith('@lid') ? String(resolvedContact.id).split('@')[0] : '') ||\n    ''\n  ).replace(/\\D/g, '');\n  const resolvedPhone = numDigits.length >= 7 ? ('+' + numDigits) : norm.phone;\n  const resolvedName = pickBestName(\n    [resolvedContact.name, resolvedContact.shortName, resolvedContact.pushName, resolvedContact.verifiedName, norm.name],\n    resolvedPhone,\n    norm.owner_push_name || ''\n  ) || resolvedPhone;\n\n  const fallback = deterministicQualify(resolvedName, norm.text);\n  let parsed = null;\n  const rawText =\n    item.json &&\n    item.json.candidates &&\n    item.json.candidates[0] &&\n    item.json.candidates[0].content &&\n    item.json.candidates[0].content.parts &&\n    item.json.candidates[0].content.parts[0] &&\n    item.json.candidates[0].content.parts[0].text;\n  if (rawText) {\n    try {\n      parsed = JSON.parse(String(rawText).replace(/```json|```/g, '').trim());\n      parsed.analysis_source = 'gemini';\n    } catch (e) {\n      parsed = null;\n    }\n  }\n  if (!parsed || !parsed.score) {\n    parsed = fallback;\n  }\n  const score = ['Hot', 'Warm', 'Cold'].includes(parsed.score) ? parsed.score : fallback.score;\n  const intent = String(parsed.intent || fallback.intent || 'other');\n  const needsHuman = Boolean(parsed.needs_human) || ['complaint', 'payment', 'human_request', 'refund', 'abuse'].includes(intent);\n  const autoSafe = ['faq', 'hours', 'shipping', 'catalog', 'greeting', 'delivery_areas'].includes(intent) && !needsHuman;\n  const canAutoSend =\n    Boolean(norm.auto_send_allowed_env) &&\n    String(norm.openwa_api_key || '').length > 0 &&\n    String(norm.openwa_send_url || '').length > 0 &&\n    autoSafe;\n\n  const orderQuantity = parsed.order_quantity || parsed.quantity || fallback.order_quantity || '';\n  const timeDue = parsed.time_due || parsed.target_date || fallback.time_due || '';\n  const serviceNeeded = parsed.service_needed || parsed.product_interest || fallback.service_needed || 'Custom Gifting';\n  const safeSender = pickBestName([parsed.sender_name, resolvedName], resolvedPhone, norm.owner_push_name || '') || resolvedName;\n  const safeClient = pickBestName([parsed.client_name, fallback.client_name, safeSender], resolvedPhone, norm.owner_push_name || '') || safeSender;\n\n  return {\n    json: {\n      message_id: norm.message_id,\n      session_id: norm.session_id,\n      chat_id: norm.chat_id,\n      phone: resolvedPhone,\n      name: resolvedName,\n      client_name: safeClient,\n      sender_name: safeSender,\n      message: norm.text,\n      score,\n      intent,\n      sentiment: String(parsed.sentiment || fallback.sentiment || 'neutral'),\n      urgency: (score === 'Hot' || needsHuman) ? 'high' : (score === 'Warm' ? 'medium' : 'low'),\n      product_interest: serviceNeeded,\n      service_needed: serviceNeeded,\n      order_quantity: orderQuantity,\n      quantity: orderQuantity,\n      rate: parsed.rate || fallback.rate || '',\n      quality: parsed.quality || fallback.quality || '',\n      time_due: timeDue,\n      target_date: timeDue,\n      order_size: parsed.order_size || fallback.order_size || '',\n      delivery_through: parsed.delivery_through || fallback.delivery_through || '',\n      keywords: Array.isArray(parsed.keywords) && parsed.keywords.length ? parsed.keywords : fallback.keywords,\n      summary: String(parsed.summary || fallback.summary || ''),\n      needs_human: needsHuman,\n      reply_message: String(parsed.reply_message || fallback.reply_message || ''),\n      analysis_source: parsed.analysis_source || 'deterministic_fallback',\n      is_hot: score === 'Hot',\n      can_auto_send: canAutoSend,\n      openwa_send_url: norm.openwa_send_url || '',\n      openwa_api_key: norm.openwa_api_key || '',\n      n8n_secret: norm.n8n_secret || '',\n      received_at: norm.timestamp,\n    },\n  };\n});"
+      }
+    },
+    {
+      "id": "94f54ed6-0dc3-42ed-8fd7-6f6fcc6e225b",
+      "name": "Check Safe Auto-Reply Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1552,
+        512
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "openwa-auto-reply",
+              "leftValue": "={{ $('Score Lead Hot Warm Cold').item.json.can_auto_send }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "657f0775-e7c9-4129-8b63-6936a2f3a370",
+      "name": "Send Reply via OpenWA",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1776,
+        512
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Score Lead Hot Warm Cold').item.json.openwa_send_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $('Score Lead Hot Warm Cold').item.json.openwa_api_key }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chatId: $('Score Lead Hot Warm Cold').item.json.chat_id, text: $('Score Lead Hot Warm Cold').item.json.reply_message }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "1011e1d2-031a-4b74-ac38-f335cb2564c0",
+      "name": "Sync to Google Sheet CRM Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1776,
+        -160
+      ],
+      "parameters": {
+        "authentication": "none",
+        "contentType": "json",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "jsonBody": "={{ JSON.stringify($('Score Lead Hot Warm Cold').item.json) }}",
+        "method": "POST",
+        "options": {
+          "timeout": 10000
+        },
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "specifyHeaders": "keypair",
+        "url": "http://localhost:5678/webhook/openwa-sheets-sync"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "3e8c7312-bf80-413f-9f8c-d74c5eb250f7",
+      "name": "Resolve OpenWA Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        384,
+        416
+      ],
+      "parameters": {
+        "authentication": "none",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $('Normalize OpenWA Event').item.json.openwa_api_key }}"
+            }
+          ]
+        },
+        "method": "GET",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          },
+          "timeout": 4000
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "url": "={{ $('Normalize OpenWA Event').item.json.openwa_contact_url }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": false
+    }
+  ],
+  "connections": {
+    "Receive OpenWA Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize OpenWA Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Inbound Lead Text": {
+      "main": [
+        [
+          {
+            "node": "Check Gemini API Key",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sync Echo or Opt-Out to SmartLead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Gemini API Key": {
+      "main": [
+        [
+          {
+            "node": "Classify Lead with Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Score Lead Hot Warm Cold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Lead with Gemini": {
+      "main": [
+        [
+          {
+            "node": "Score Lead Hot Warm Cold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Lead Hot Warm Cold": {
+      "main": [
+        [
+          {
+            "node": "Check Safe Auto-Reply Gate",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sync to Google Sheet CRM Workflow",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [],
+        []
+      ]
+    },
+    "Check Safe Auto-Reply Gate": {
+      "main": [
+        [
+          {
+            "node": "Send Reply via OpenWA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize OpenWA Event": {
+      "main": [
+        [
+          {
+            "node": "Resolve OpenWA Contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve OpenWA Contact": {
+      "main": [
+        [
+          {
+            "node": "Filter Inbound Lead Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  },
+  "nodeGroups": [
+    {
+      "id": "d658d618-e6a7-43a0-ba29-e051487fc765",
+      "name": "Ingest and Filter",
+      "nodeNames": [
+        "Normalize OpenWA Event",
+        "Resolve OpenWA Contact",
+        "Filter Inbound Lead Text"
+      ],
+      "description": "Normalizes OpenWA webhooks, resolves @lid contacts, and filters inbound customer text vs owner echoes."
+    },
+    {
+      "id": "7c6fa716-60a8-4d58-8be2-edf68d696b24",
+      "name": "AI Lead Scoring",
+      "nodeNames": [
+        "Check Gemini API Key",
+        "Classify Lead with Gemini",
+        "Score Lead Hot Warm Cold"
+      ],
+      "description": "Classifies inbound customer text via Gemini with deterministic order-field fallback."
+    },
+    {
+      "id": "f2502e7e-d223-4fad-b038-1ed0e33126f6",
+      "name": "Gated OpenWA Auto-Reply",
+      "nodeNames": [
+        "Check Safe Auto-Reply Gate",
+        "Send Reply via OpenWA"
+      ],
+      "description": "Sends safe FAQ replies via OpenWA X-API-Key only when auto-send is explicitly enabled."
+    }
+  ]
+}

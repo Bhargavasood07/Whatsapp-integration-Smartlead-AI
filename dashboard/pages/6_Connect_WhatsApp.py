@@ -1,3 +1,5 @@
+import base64
+
 import httpx
 import streamlit as st
 
@@ -22,16 +24,21 @@ except Exception as exc:
     st.stop()
 
 ycloud_ready = bool(agent.get("ycloud_configured") and agent.get("ycloud_webhook_configured"))
+openwa_ready = bool(agent.get("openwa_configured"))
 whapi_ready = bool(agent.get("whapi_configured"))
 meta_ready = bool(agent.get("meta_verify_configured") and agent.get("meta_secret_configured"))
-agent_connected = whapi_ready or ycloud_ready or meta_ready
+agent_connected = openwa_ready or whapi_ready or ycloud_ready or meta_ready
 jobs = agent.get("jobs") or {}
 src = agent.get("messages_by_source") or {}
 
 provider_hint = (
-    "Whapi.Cloud + n8n"
-    if whapi_ready
-    else ("YCloud Coexistence" if ycloud_ready else ("Meta Cloud API" if meta_ready else "Enter API key or Whapi token"))
+    "OpenWA + n8n (Self-Hosted)"
+    if (openwa_ready and (agent.get("active_whatsapp_provider") == "openwa" or not whapi_ready))
+    else (
+        "Whapi.Cloud + n8n"
+        if whapi_ready
+        else ("YCloud Coexistence" if ycloud_ready else ("Meta Cloud API" if meta_ready else "Connect OpenWA or Whapi"))
+    )
 )
 
 ui_theme.render_kpi_cards(
@@ -100,8 +107,9 @@ def _format_api_error(exc: Exception) -> str:
     return str(exc)
 
 
-tab_whapi, tab_official, tab_meta, tab_monitor, tab_fallback = st.tabs(
+tab_openwa, tab_whapi, tab_official, tab_meta, tab_monitor, tab_fallback = st.tabs(
     [
+        "🔑 OpenWA (Self-Hosted API Key)",
         "🟢 Whapi.Cloud (No Meta Approval)",
         "🤖 Official Automated Agent (YCloud)",
         "🔌 Direct Meta Cloud API",
@@ -109,6 +117,190 @@ tab_whapi, tab_official, tab_meta, tab_monitor, tab_fallback = st.tabs(
         "📂 Older Chats > 6 Mo (.txt Fallback)",
     ]
 )
+
+with tab_openwa:
+    st.subheader("Connect OpenWA Self-Hosted WhatsApp API Gateway (Free X-API-Key)")
+    st.info(
+        "Powered by **rmyndharis/OpenWA** running locally with auto-generated `X-API-Key` auth. "
+        "Scan the WhatsApp Linked Devices QR code (or request an 8-character pairing code) below — "
+        "live messages automatically stream through **n8n (`:5678/webhook/openwa-lead-qualifier`)** "
+        "into SmartLead's SQLite/Supabase DB, lead scoring, Google Sheets, and Excel Online."
+    )
+
+    try:
+        owa_state = api_client.get("/automation/openwa-session")
+    except Exception as exc:
+        owa_state = {"configured": False, "status": "error", "error": _format_api_error(exc)}
+
+    owa_status = str(owa_state.get("status") or "not_configured")
+    st_top1, st_top2 = st.columns([4, 1])
+    st_top1.caption(
+        f"Gateway: `{owa_state.get('base_url') or 'http://localhost:2785'}` · "
+        f"Session ID: `{owa_state.get('session_id') or 'Not Created'}` · "
+        f"Status: **`{owa_status}`**"
+        + (f" · Linked Phone: **{owa_state.get('phone')}**" if owa_state.get("phone") else "")
+    )
+    if st_top2.button("🔄 Refresh OpenWA", key="refresh_openwa_btn"):
+        st.rerun()
+
+    if owa_status == "ready":
+        st.success(
+            f"OpenWA session is LIVE and authenticated for {owa_state.get('phone') or 'your WhatsApp account'} "
+            f"({owa_state.get('push_name') or 'Connected'})!"
+        )
+    elif owa_status == "qr_ready" and owa_state.get("qr_code"):
+        qr_col1, qr_col2 = st.columns([1, 2])
+        qr_val = str(owa_state["qr_code"])
+        try:
+            if qr_val.startswith("data:image/") and "," in qr_val:
+                qr_col1.image(base64.b64decode(qr_val.split(",", 1)[1]), caption="WhatsApp Linked Devices QR", width=260)
+            else:
+                qr_col1.image(qr_val, caption="WhatsApp Linked Devices QR", width=260)
+        except Exception:
+            qr_col1.warning("Could not decode QR preview; open http://localhost:2785 directly to scan.")
+        qr_col2.markdown(
+            """
+            **Link your WhatsApp Business App in 15 seconds:**
+            1. Open **WhatsApp Business** on your phone.
+            2. Tap **Settings (⋮)** -> **Linked Devices** -> **Link a Device**.
+            3. Scan this QR code (or generate an **8-character pairing code** below), then click **Refresh OpenWA**.
+            """
+        )
+    elif owa_state.get("configured"):
+        st.warning(
+            f"OpenWA session status is currently `{owa_status}`. Click **Connect / Start OpenWA Session** below "
+            "or open the OpenWA Dashboard at http://localhost:2785."
+        )
+        if owa_state.get("error"):
+            st.caption(f"Details: {owa_state['error']}")
+
+    if st.session_state.get("openwa_pairing_code"):
+        st.success(
+            f"Enter this 8-character code in WhatsApp -> Linked Devices -> Link with phone number: "
+            f"**`{st.session_state['openwa_pairing_code']}`**"
+        )
+
+    with st.expander("📱 Alternative: Link with 8-Character Phone Pairing Code (No QR Camera Needed)", expanded=False):
+        with st.form("openwa_pairing_form"):
+            p1, p2 = st.columns([2, 1])
+            pair_phone = p1.text_input(
+                "Your WhatsApp Phone Number (digits with country code)",
+                value=agent.get("wa_business_number") or "",
+                placeholder="9198XXXXXXXX",
+            )
+            pair_sid = p2.text_input(
+                "Session ID (optional)",
+                value=owa_state.get("session_id") or "",
+            )
+            if st.form_submit_button("🔢 Generate Pairing Code"):
+                if not pair_phone.strip():
+                    st.error("Enter your WhatsApp phone number including country code (e.g. 9198XXXXXXXX).")
+                else:
+                    try:
+                        p_res = api_client.post(
+                            "/automation/openwa-pairing-code",
+                            {"phone_number": pair_phone.strip(), "session_id": pair_sid.strip()},
+                        )
+                        st.session_state["openwa_pairing_code"] = p_res.get("code") or str(p_res)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Pairing code request failed: {_format_api_error(exc)}")
+
+    with st.form("openwa_connect_form"):
+        oc1, oc2 = st.columns(2)
+        openwa_api_key = oc1.text_input(
+            "OpenWA X-API-Key (leave blank to reuse saved .env key)",
+            type="password",
+            placeholder="owa_k1_... (auto-provisioned from Docker container)",
+        )
+        openwa_base_url = oc2.text_input(
+            "OpenWA Gateway Base URL",
+            value=agent.get("openwa_base_url") or "http://localhost:2785",
+        )
+        oc3, oc4, oc5 = st.columns(3)
+        openwa_route = oc3.selectbox(
+            "Webhook Destination",
+            options=["n8n", "direct", "none"],
+            format_func=lambda x: {
+                "n8n": "n8n OpenWA Lead Qualifier (:5678)",
+                "direct": "Direct SmartLead Backend (/webhooks/openwa)",
+                "none": "Credentials Only",
+            }[x],
+        )
+        openwa_session_name = oc4.text_input("Session Name", value="smartlead")
+        openwa_n8n_url = oc5.text_input("n8n Internal Webhook Base", value="http://host.docker.internal:5678")
+
+        if st.form_submit_button("⚡ Connect / Start OpenWA Session & Wire n8n", type="primary"):
+            try:
+                res = api_client.post(
+                    "/automation/connect-openwa",
+                    {
+                        "openwa_api_key": openwa_api_key.strip(),
+                        "openwa_base_url": openwa_base_url.strip() or "http://localhost:2785",
+                        "openwa_session_id": (owa_state.get("session_id") or "").strip(),
+                        "session_name": openwa_session_name.strip() or "smartlead",
+                        "webhook_route": openwa_route,
+                        "n8n_base_url": openwa_n8n_url.strip() or "http://host.docker.internal:5678",
+                    },
+                )
+                st.session_state["connect_flash"] = (
+                    f"OpenWA session `{res.get('session_id')}` status: `{res.get('session_status')}`. "
+                    + (res.get("next_step") or "")
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not connect OpenWA: {_format_api_error(exc)}")
+
+    col_t1, col_t2 = st.columns(2)
+    if col_t1.button("▶ Run 1-Click OpenWA Signed Webhook Self-Test", key="openwa_self_test_btn"):
+        try:
+            rt = api_client.post(
+                "/automation/test-webhook-roundtrip",
+                {
+                    "provider": "openwa",
+                    "phone": "+919999000222",
+                    "name": "OpenWA Live Check",
+                    "text": "Hi! Looking for 40 custom wedding hampers for next Friday. Please share quote.",
+                },
+            )
+            st.session_state["pipeline_test_result"] = rt
+            lead = rt.get("lead") or {}
+            st.session_state["connect_flash"] = (
+                f"OpenWA self-test verified ({rt.get('event_id')})! Lead scored {lead.get('score', 'Updated')}."
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"OpenWA self-test failed: {_format_api_error(exc)}")
+
+    if owa_state.get("webhooks"):
+        with st.expander("🔗 Registered OpenWA Webhooks", expanded=False):
+            st.json(owa_state["webhooks"])
+
+    with st.expander("📥 Fetch Existing OpenWA Chats into SmartLead DB", expanded=False):
+        with st.form("openwa_fetch_history_form"):
+            of1, of2, of3 = st.columns(3)
+            owa_hist_phone = of1.text_input("Specific Customer Phone (optional)", placeholder="+9198XXXXXXXX")
+            owa_chat_limit = of2.number_input("Recent Chats to Scan", min_value=1, max_value=100, value=10)
+            owa_msgs_per_chat = of3.number_input("Messages per Chat", min_value=1, max_value=100, value=50)
+            owa_analyze = st.checkbox("Run AI Lead Scoring after import", value=True, key="owa_hist_analyze")
+            if st.form_submit_button("📥 Fetch OpenWA Chats Now"):
+                try:
+                    f_out = api_client.post(
+                        "/automation/fetch-openwa-history",
+                        {
+                            "chat_phone": owa_hist_phone.strip(),
+                            "chat_limit": int(owa_chat_limit),
+                            "messages_per_chat": int(owa_msgs_per_chat),
+                            "analyze": bool(owa_analyze),
+                        },
+                    )
+                    st.session_state["connect_flash"] = (
+                        f"Fetched {f_out.get('messages_fetched', 0)} message(s) across {f_out.get('chats_scanned', 0)} chat(s); "
+                        f"inserted {f_out.get('messages_inserted', 0)} new rows and updated {f_out.get('contacts_updated', 0)} leads."
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not fetch OpenWA chats: {_format_api_error(exc)}")
 
 with tab_whapi:
     st.subheader("Connect Whapi.Cloud + n8n Lead Qualification (No Meta Verification)")
@@ -251,11 +443,12 @@ with tab_whapi:
             if lead.get("insight_summary"):
                 st.write(f"**Summary:** {lead['insight_summary']}")
 
-    if st.button("📊 Sync SmartLead Leads to Google Sheets Now"):
+    if st.button("📊 Sync SmartLead <-> Google Sheet Now"):
         try:
-            sres = api_client.post("/automation/sync-sheets", {})
+            sres = api_client.post("/integrations/sheets/sync-now", {})
             st.session_state["connect_flash"] = (
-                f"Google Sheets sync: {sres.get('rows_synced', 0)} of {sres.get('total_leads', 0)} leads synced to tab '{sres.get('sheet_tab')}'."
+                f"Google Sheets sync ({sres.get('status')}): {sres.get('rows_synced', 0)} leads & "
+                f"{sres.get('messages_synced', 0)} messages synced to tab '{sres.get('lead_tab', 'WhatsAppLeads')}'."
             )
             st.rerun()
         except Exception as exc:
@@ -550,45 +743,55 @@ with tab_meta:
     )
 
 with tab_monitor:
-    col_h1, col_h2 = st.columns([4, 1])
+    col_h1, col_h2, col_h3 = st.columns([3.2, 1, 1])
     col_h1.subheader("Live Agent Ingestion & Worker Health")
-    if col_h2.button("🔄 Refresh Status"):
+    auto_mon = col_h2.toggle("Auto-Refresh (15s)", value=True, key="connect_mon_auto")
+    if col_h3.button("🔄 Refresh Status"):
         st.rerun()
 
-    st.write(
-        {
-            "Active Provider": agent.get("active_whatsapp_provider"),
-            "Automation Mode": agent.get("mode"),
-            "Whapi.Cloud Configured": whapi_ready,
-            "YCloud Coexistence Ready": ycloud_ready,
-            "Direct Meta Ready": meta_ready,
-            "Gemini AI Key Set": agent.get("gemini_configured"),
-            "Google Sheet Configured": agent.get("google_sheet_configured"),
-            "n8n URL": agent.get("n8n_base_url") or "http://localhost:5678",
-            "Storage Backend": agent.get("db_backend"),
-            "Total Webhook Events": agent.get("total_events_received"),
-            "Last Webhook Event At": agent.get("last_event_at") or "None yet",
-            "Total Leads in Dashboard": agent.get("total_leads"),
-        }
-    )
+    @st.fragment(run_every=15 if auto_mon else None)
+    def _render_live_monitor_health() -> None:
+        fresh_agent = api_client.get("/automation/agent-status")
+        fresh_jobs = fresh_agent.get("jobs") or {}
+        fresh_src = fresh_agent.get("messages_by_source") or {}
+        st.write(
+            {
+                "Active Provider": fresh_agent.get("active_whatsapp_provider"),
+                "Automation Mode": fresh_agent.get("mode"),
+                "OpenWA Configured": bool(fresh_agent.get("openwa_configured")),
+                "OpenWA Base URL": fresh_agent.get("openwa_base_url") or "http://localhost:2785",
+                "OpenWA Session ID": fresh_agent.get("openwa_session_id") or "None",
+                "Google Sheet Configured": fresh_agent.get("google_sheet_configured"),
+                "Google Sheet URL": fresh_agent.get("google_sheet_url") or "",
+                "Google Sheet Auto-Sync (sec)": fresh_agent.get("google_sheet_sync_interval_seconds", 20),
+                "Excel Sync Enabled": bool(fresh_agent.get("excel_sync_enabled", False)),
+                "n8n URL": fresh_agent.get("n8n_base_url") or "http://localhost:5678",
+                "Storage Backend": fresh_agent.get("db_backend"),
+                "Total Webhook Events": fresh_agent.get("total_events_received"),
+                "Last Webhook Event At": fresh_agent.get("last_event_at") or "None yet",
+                "Total Leads in Dashboard": fresh_agent.get("total_leads"),
+            }
+        )
 
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Live Inbound", src.get("live", 0))
-    s2.metric("Phone App Echoes", src.get("echo", 0))
-    s3.metric("6-Mo History Sync", src.get("history", 0))
-    s4.metric("Manual Exports", src.get("export", 0))
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Live Inbound", fresh_src.get("live", 0))
+        s2.metric("Phone App Echoes", fresh_src.get("echo", 0))
+        s3.metric("6-Mo History Sync", fresh_src.get("history", 0))
+        s4.metric("Manual Exports", fresh_src.get("export", 0))
 
-    failures = jobs.get("recent_failures") or []
-    if failures:
-        st.warning("Recent Failed Worker Jobs:")
-        st.dataframe(failures, use_container_width=True)
+        failures = fresh_jobs.get("recent_failures") or []
+        if failures:
+            st.warning("Recent Failed Worker Jobs:")
+            st.dataframe(failures, width="stretch")
 
-    recent_events = agent.get("recent_events") or []
-    if recent_events:
-        st.markdown("**Recent Webhook Events Received**")
-        st.dataframe(recent_events, use_container_width=True)
-    else:
-        st.info("No webhook events logged yet. Run the 1-Click Self-Test in Tab 1 or link YCloud to start streaming.")
+        recent_ev = fresh_agent.get("recent_events") or []
+        if recent_ev:
+            st.markdown("**Recent Webhook Events Received**")
+            st.dataframe(recent_ev, width="stretch")
+        else:
+            st.info("No webhook events logged yet. Run the 1-Click Self-Test in Tab 1 or connect OpenWA/Whapi to start streaming.")
+
+    _render_live_monitor_health()
 
 with tab_fallback:
     st.subheader("Import Older Chats (> 6 Months) via WhatsApp .txt Export")

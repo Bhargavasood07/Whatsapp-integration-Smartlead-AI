@@ -126,6 +126,8 @@ async def list_inbox_messages(
                     m.sent_at AS received_at,
                     COALESCE(l.score, 'Cold') AS lead_score,
                     l.latest_intent,
+                    CASE WHEN l.last_synced_at IS NOT NULL THEN 'synced' ELSE 'pending' END AS google_sheet_sync_status,
+                    l.last_synced_at AS google_sheet_synced_at,
                     COALESCE(ems.status, m.excel_sync_status, 'pending') AS excel_sync_status,
                     COALESCE(ems.attempts, m.excel_sync_attempts, 0) AS excel_sync_attempts,
                     COALESCE(ems.last_error, m.excel_last_error) AS excel_last_error,
@@ -148,10 +150,13 @@ async def list_inbox_messages(
                 SELECT
                     COUNT(*) AS total,
                     SUM(CASE WHEN m.direction = 'inbound' THEN 1 ELSE 0 END) AS inbound,
+                    SUM(CASE WHEN l.last_synced_at IS NOT NULL THEN 1 ELSE 0 END) AS sheet_synced,
                     SUM(CASE WHEN COALESCE(ems.status, m.excel_sync_status, 'pending') = 'synced' THEN 1 ELSE 0 END) AS synced,
                     SUM(CASE WHEN COALESCE(ems.status, m.excel_sync_status, 'pending') = 'pending' THEN 1 ELSE 0 END) AS pending,
                     SUM(CASE WHEN COALESCE(ems.status, m.excel_sync_status, 'pending') = 'failed' THEN 1 ELSE 0 END) AS failed
                 FROM messages m
+                JOIN contacts c ON c.id = m.contact_id
+                LEFT JOIN leads l ON l.contact_id = c.id
                 LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
                 """
             )
@@ -163,6 +168,7 @@ async def list_inbox_messages(
         "summary": {
             "total": int(stats.get("total") or 0),
             "inbound": int(stats.get("inbound") or 0),
+            "sheet_synced": int(stats.get("sheet_synced") or 0),
             "synced": int(stats.get("synced") or 0),
             "pending": int(stats.get("pending") or 0),
             "failed": int(stats.get("failed") or 0),

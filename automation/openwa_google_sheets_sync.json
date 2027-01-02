@@ -1,0 +1,552 @@
+{
+  "name": "WA-SmartLead - Google Sheet CRM & 30s Auto-Sync",
+  "description": "Receives analyzed WhatsApp lead events from OpenWA qualification and runs 30-second scheduled two-way sync across DB, Google Sheet (1X5VmNqhYG5nLYN5sh8kscA0s3gDMBWCrby4UCrdtt98 gid=0), and Website dashboard.",
+  "nodes": [
+    {
+      "id": "4b38c61c-ceaa-4062-8c84-0927ad5a6ce7",
+      "name": "Receive Lead Entry Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "openwa-sheets-sync",
+        "authentication": "none",
+        "responseMode": "onReceived"
+      },
+      "webhookId": "19afaceb-3908-4071-9dc6-1d7b0c901237"
+    },
+    {
+      "id": "6bb08949-de31-4447-a339-4f5031c67887",
+      "name": "Extract Order and Lead Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        224
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\n\nconst rawInput = $input.first().json;\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\nconst text = String(payload.message || payload.body || payload.text || '').trim();\nconst lower = text.toLowerCase();\n\nconst qtyMatch = text.match(/\\b(\\d+(?:,\\d{3})?)\\s+(?:[a-zA-Z-]+\\s+){0,6}(boxes|hampers|units|pcs|pieces|sets|packs|cartons|kits|kg|kgs|grams|g|items)\\b/i);\nconst altQty = text.match(/\\b(?:qty|quantity|order\\s+(?:of|for)|need)\\s*[:=-]?\\s*(\\d{1,6})\\b(?!\\s*(?:\u20b9|rs\\.?|inr|\\$|usd|eur|\\/|-))/i);\nconst qtyDigits = qtyMatch ? qtyMatch[1].replace(/,/g, '') : (altQty ? altQty[1] : '');\nconst orderQty = String(\n  payload.order_quantity ||\n  payload.quantity ||\n  (qtyMatch ? (qtyMatch[1] + ' ' + qtyMatch[2].toLowerCase()) : (altQty ? altQty[1] : '')) ||\n  ''\n).trim();\n\nconst rateMatch = text.match(/(?:(?:\u20b9|\\$)\\s*\\d[\\d,]*(?:\\.\\d+)?(?:\\s*(?:\\/|per)\\s*[a-zA-Z]+)?|\\b(?:rs\\.?|inr|usd|eur)\\s*\\d[\\d,]*(?:\\.\\d+)?(?:\\s*(?:\\/|per)\\s*[a-zA-Z]+)?|\\b\\d[\\d,]*(?:\\.\\d+)?\\s*(?:\\/|per)\\s*(?:box|hamper|pc|piece|unit|set|pack|kg|item)\\b|\\b(?:rate|price|budget|quote)\\s*(?:is|of|around|under|at|:)?\\s*(?:\u20b9|\\$|\\b(?:rs\\.?|inr|usd)\\b)?\\s*\\d[\\d,]*k?\\b)/i);\nconst rate = String(payload.rate || (rateMatch ? rateMatch[0].replace(/\\s+/g, ' ').trim() : '')).trim();\n\nconst qualityTerms = [\n  ['premium', 'Premium'], ['luxury', 'Luxury'], ['gold foil', 'Gold Foil'], ['foil', 'Foil Finish'],\n  ['rigid', 'Rigid Board'], ['velvet', 'Velvet Finish'], ['matte', 'Matte Finish'], ['glossy', 'Glossy Finish'],\n  ['magnetic', 'Magnetic Lid'], ['wooden', 'Wooden'], ['acrylic', 'Acrylic'], ['mdf', 'MDF'],\n  ['kraft', 'Kraft'], ['eco', 'Eco-Friendly'], ['standard', 'Standard'], ['custom', 'Customised'],\n];\nconst qualityHits = qualityTerms.filter(([k]) => lower.includes(k)).map(([, label]) => label);\nconst quality = String(payload.quality || qualityHits.slice(0, 3).join(', ')).trim();\n\nconst dueMatch = text.match(/\\b(\\d{1,2}(?:st|nd|rd|th)?\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\\s+\\d{4})?|\\d{1,2}[\\/-]\\d{1,2}(?:[\\/-]\\d{2,4})?|(?:next|this)\\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month)|(?:by\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|eod)|within\\s+\\d+\\s*(?:days?|hours?|weeks?))\\b/i);\nconst timeDue = String(payload.time_due || payload.target_date || (dueMatch ? dueMatch[1].replace(/^by\\s+/i, '').trim() : '')).trim();\n\nconst dimMatch = text.match(/\\b(\\d+(?:\\.\\d+)?\\s*[x\u00d7*]\\s*\\d+(?:\\.\\d+)?(?:\\s*[x\u00d7*]\\s*\\d+(?:\\.\\d+)?)?\\s*(?:inch|inches|in|cm|mm|ft)?)\\b/i);\nconst qtyNum = qtyDigits ? Number(qtyDigits) : NaN;\nlet tier = '';\nif (!Number.isNaN(qtyNum)) {\n  if (qtyNum >= 100) tier = 'Bulk (' + qtyNum + ' units)';\n  else if (qtyNum >= 50) tier = 'Large (' + qtyNum + ' units)';\n  else if (qtyNum >= 15) tier = 'Medium (' + qtyNum + ' units)';\n  else tier = 'Small (' + qtyNum + ' units)';\n}\nconst orderSize = String(payload.order_size || [dimMatch ? dimMatch[1].trim() : '', tier].filter(Boolean).join(' \u00b7 ')).trim();\n\nconst deliveryMap = [\n  [/\\bblue\\s*dart\\b/i, 'BlueDart Courier'],\n  [/\\bdtdc\\b/i, 'DTDC Courier'],\n  [/\\bdelhivery\\b/i, 'Delhivery'],\n  [/\\bshiprocket\\b/i, 'Shiprocket'],\n  [/\\bporter\\b/i, 'Porter Local Delivery'],\n  [/\\bdunzo\\b/i, 'Dunzo Local'],\n  [/\\bspeed\\s*post\\b/i, 'India Speed Post'],\n  [/\\bfedex\\b/i, 'FedEx Express'],\n  [/\\bdhl\\b/i, 'DHL Express'],\n  [/\\bself[\\s-]*pickup\\b/i, 'Self Pickup'],\n  [/\\bpickup\\b/i, 'Self Pickup'],\n  [/\\bair\\b/i, 'Air Express Courier'],\n  [/\\bcourier\\b/i, 'Courier Partner'],\n  [/\\bdeliver(?:y|ies|ed)?\\b/i, 'Courier / Doorstep Delivery'],\n  [/\\bship(?:ping|ped)?\\b/i, 'Courier Shipping'],\n];\nconst dlvHit = deliveryMap.find(([re]) => re.test(lower));\nconst deliveryThrough = String(payload.delivery_through || (dlvHit ? dlvHit[1] : '')).trim();\n\nlet serviceNeeded = String(payload.service_needed || payload.product_interest || '').trim();\nif (!serviceNeeded || serviceNeeded === 'Custom Gifting & Packaging') {\n  const inqMatch = text.match(/\\b(?:enquir(?:y|ies)|inquir(?:y|ies)|query|interested\\s+in)\\s+(?:about|for|of|on)?\\s*(?:the\\s+)?([a-zA-Z][a-zA-Z0-9 &-]{2,30})/i);\n  if (/(t-shirt|tshirt|\u091f\u0940-\u0936\u0930\u094d\u091f|\u091f\u0940\u0936\u0930\u094d\u091f|\u0936\u0930\u094d\u091f|shirt|uniform|\u0938\u094d\u091f\u093e\u092b)/.test(lower)) {\n    serviceNeeded = /(print|printing|\u092a\u094d\u0930\u093f\u0902\u091f|logo|custom|\u0938\u094d\u091f\u093e\u092b|staff|business|team|\u091f\u0940\u092e)/.test(lower) ? 'Custom T-Shirt & Apparel Printing' : 'Custom Apparel & Merchandise';\n  }\n  else if (lower.includes('wedding') && lower.includes('hamper')) serviceNeeded = 'Custom Wedding Gift Hampers';\n  else if (lower.includes('corporate')) serviceNeeded = 'Corporate Gifting & Hampers';\n  else if (lower.includes('hamper')) serviceNeeded = 'Custom Gift Hampers';\n  else if (lower.includes('box') || lower.includes('packaging')) serviceNeeded = 'Custom Gift Boxes & Packaging';\n  else if (inqMatch) serviceNeeded = 'Product Enquiry (' + inqMatch[1].replace(/[?.!,]+$/g, '').trim() + ')';\n  else serviceNeeded = serviceNeeded || 'Custom Gifting & Packaging';\n}\n\nconst senderName = String(payload.sender_name || payload.name || payload.phone || 'Customer').trim();\nconst clientMatch = text.match(/\\b(?:client|company|for client|on behalf of|customer)\\s*[:=-]?\\s*([A-Z][A-Za-z0-9 .&'-]{1,40})|\\bfor\\s+([A-Z][A-Za-z0-9&'.-]+(?:\\s+[A-Z][A-Za-z0-9&'.-]+){0,2})(?=\\s+(?:at|due|via|on|by|with|in|@)\\b|[,.]|$)/);\nconst candClient = clientMatch ? String(clientMatch[1] || clientMatch[2] || '').trim() : '';\nconst nonNames = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday','tomorrow','today','next','this'];\nconst resolvedClient = (candClient && !nonNames.includes(candClient.split(/\\s+/)[0].toLowerCase())) ? candClient : senderName;\nconst explicitClient = String(payload.client_name || '').trim();\nconst clientName = (explicitClient && explicitClient !== senderName) ? explicitClient : resolvedClient;\n\nlet score = String(payload.score || '').trim();\nif (!['Hot', 'Warm', 'Cold'].includes(score)) {\n  const isOrder = /(want to order|place order|book now|how to pay|upi|gpay|phonepe|confirm order|order)/.test(lower);\n  const isPrice = /(price|cost|rate|quote|discount|bulk|custom|budget|enquiry|inquiry|query|\u092a\u094d\u0930\u093f\u0902\u091f|\u091f\u0940-\u0936\u0930\u094d\u091f|\u091f\u0940\u0936\u0930\u094d\u091f)/.test(lower);\n  if (isOrder || (orderQty && timeDue) || /(urgent|asap)/.test(lower)) score = 'Hot';\n  else if (isPrice || orderQty || rate || quality) score = 'Warm';\n  else score = 'Cold';\n}\n\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\n\nreturn [\n  {\n    json: {\n      phone: String(payload.phone || ''),\n      client_name: clientName,\n      sender_name: senderName,\n      score,\n      stage: String(payload.stage || 'Interested'),\n      urgency: String(payload.urgency || (score === 'Hot' ? 'high' : (score === 'Warm' ? 'medium' : 'low'))),\n      intent: String(payload.intent || 'custom_order'),\n      sentiment: String(payload.sentiment || 'neutral'),\n      order_quantity: orderQty,\n      rate,\n      quality,\n      time_due: timeDue,\n      order_size: orderSize,\n      service_needed: serviceNeeded,\n      delivery_through: deliveryThrough,\n      summary: String(payload.summary || (score + ' lead (' + serviceNeeded + ') synced to Google Sheet.')),\n      message: text,\n      message_id: String(payload.message_id || ('n8n_sheet_' + Date.now())),\n      message_type: String(payload.message_type || 'text'),\n      direction: String(payload.direction || 'inbound'),\n      received_at: String(payload.received_at || new Date().toISOString()),\n      keywords: Array.isArray(payload.keywords) ? payload.keywords : [],\n      ingest_url: smartleadBase + '/integrations/sheets/n8n-ingest',\n      n8n_secret: n8nSecret,\n    },\n  },\n];"
+      }
+    },
+    {
+      "id": "70d2f1df-01e4-4bee-8503-22f2b7eaa8d5",
+      "name": "Ingest Lead to Google Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        496,
+        224
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Extract Order and Lead Fields').item.json.ingest_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $('Extract Order and Lead Fields').item.json.n8n_secret }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ phone: $('Extract Order and Lead Fields').item.json.phone, client_name: $('Extract Order and Lead Fields').item.json.client_name, sender_name: $('Extract Order and Lead Fields').item.json.sender_name, score: $('Extract Order and Lead Fields').item.json.score, stage: $('Extract Order and Lead Fields').item.json.stage, urgency: $('Extract Order and Lead Fields').item.json.urgency, intent: $('Extract Order and Lead Fields').item.json.intent, sentiment: $('Extract Order and Lead Fields').item.json.sentiment, order_quantity: $('Extract Order and Lead Fields').item.json.order_quantity, rate: $('Extract Order and Lead Fields').item.json.rate, quality: $('Extract Order and Lead Fields').item.json.quality, time_due: $('Extract Order and Lead Fields').item.json.time_due, order_size: $('Extract Order and Lead Fields').item.json.order_size, service_needed: $('Extract Order and Lead Fields').item.json.service_needed, delivery_through: $('Extract Order and Lead Fields').item.json.delivery_through, summary: $('Extract Order and Lead Fields').item.json.summary, message: $('Extract Order and Lead Fields').item.json.message, message_id: $('Extract Order and Lead Fields').item.json.message_id, message_type: $('Extract Order and Lead Fields').item.json.message_type, direction: $('Extract Order and Lead Fields').item.json.direction, received_at: $('Extract Order and Lead Fields').item.json.received_at, keywords: $('Extract Order and Lead Fields').item.json.keywords }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "5f14850c-0ff1-4890-a651-c057a26b67b7",
+      "name": "Verify Google Sheet Stored",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        752,
+        96
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "sheet-stored-check",
+              "leftValue": "={{ $('Ingest Lead to Google Sheet').item.json.status === 'stored' }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "0cef3c05-36ee-419b-9f0f-e54e9a911c31",
+      "name": "Handle Google Sheet Sync Error",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1136,
+        192
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "c376d776-4764-42a6-83d6-21ee363d935f",
+      "name": "Mark Google Sheet Synced",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1024,
+        64
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "d6fe4a3a-561e-4348-be0a-0cd7cefc615e",
+      "name": "Every 30 Seconds Sync",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        416
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "seconds",
+              "secondsInterval": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "97c51f69-cf9b-4d0f-9185-f6d7c1d22bf4",
+      "name": "Build 30s Sync Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        416
+      ],
+      "parameters": {
+        "jsCode": "const safeEnv = (key) => {\n  try {\n    return String((typeof $env !== 'undefined' && $env && $env[key]) || '').trim();\n  } catch (e) {\n    return '';\n  }\n};\nconst smartleadBase = (safeEnv('SMARTLEAD_API_URL') || 'http://host.docker.internal:8000').replace(/\\/$/, '');\nconst n8nSecret = safeEnv('N8N_WEBHOOK_SECRET');\nreturn [{\n  json: {\n    sync_url: smartleadBase + '/integrations/sheets/sync-bidirectional',\n    n8n_secret: n8nSecret,\n  },\n}];",
+        "language": "javaScript",
+        "mode": "runOnceForAllItems"
+      }
+    },
+    {
+      "id": "d557ae91-557f-4a8d-9421-4f0ae5c73872",
+      "name": "Run 30s Sheet & Website Sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        528,
+        416
+      ],
+      "parameters": {
+        "authentication": "none",
+        "contentType": "json",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Secret",
+              "value": "={{ $('Build 30s Sync Request').item.json.n8n_secret }}"
+            }
+          ]
+        },
+        "jsonBody": "{}",
+        "method": "POST",
+        "options": {
+          "timeout": 20000
+        },
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "specifyHeaders": "keypair",
+        "url": "={{ $('Build 30s Sync Request').item.json.sync_url }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "executeOnce": true
+    },
+    {
+      "id": "d432e746-398b-487a-8f3f-1650ba88f6da",
+      "name": "Receive Sheet Feed Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        640
+      ],
+      "parameters": {
+        "authentication": "none",
+        "httpMethod": "GET",
+        "options": {
+          "allowedOrigins": "*"
+        },
+        "path": "openwa-sheets-feed",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "94dab200-77a0-48c6-a5eb-3807298df0e1"
+    },
+    {
+      "id": "06e79d85-fa55-4de2-8830-069fd25a05b3",
+      "name": "Fetch Sheet Feed From SmartLead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        272,
+        640
+      ],
+      "parameters": {
+        "authentication": "none",
+        "method": "GET",
+        "options": {
+          "timeout": 8000
+        },
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "secret",
+              "value": "={{ $('Receive Sheet Feed Request').item.json.query.secret ?? '' }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "url": "http://host.docker.internal:8000/integrations/sheets/feed"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "8e688f42-4b87-4847-bc2b-cc15159adcf3",
+      "name": "Respond Sheet Feed OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        528,
+        592
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 200
+        },
+        "respondWith": "firstIncomingItem"
+      }
+    },
+    {
+      "id": "0421c562-c775-41c6-b878-ee783664239f",
+      "name": "Respond Sheet Feed Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        528,
+        704
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 502
+        },
+        "respondBody": {
+          "error": "feed_error",
+          "message": "SmartLead Google Sheet feed unavailable or unauthorized"
+        },
+        "respondWith": "json"
+      }
+    },
+    {
+      "id": "de145429-143b-4e26-9245-2433ca736ed0",
+      "name": "Receive Sheet Edit Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        896
+      ],
+      "parameters": {
+        "authentication": "none",
+        "httpMethod": "POST",
+        "options": {
+          "allowedOrigins": "*"
+        },
+        "path": "openwa-sheets-edit",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "5f860482-6ae1-4bdd-bd4a-7f004972d582"
+    },
+    {
+      "id": "956f2491-37dd-4a72-be4a-d1114a088bb0",
+      "name": "Forward Sheet Edit to SmartLead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        272,
+        896
+      ],
+      "parameters": {
+        "authentication": "none",
+        "contentType": "json",
+        "jsonBody": "={{ $('Receive Sheet Edit Webhook').item.json.body ?? {} }}",
+        "method": "POST",
+        "options": {
+          "timeout": 8000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "url": "http://host.docker.internal:8000/integrations/sheets/apps-script-edit"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "84bbf62e-efda-4e82-8954-f61c9c94aa13",
+      "name": "Respond Sheet Edit OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        528,
+        848
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 200
+        },
+        "respondWith": "firstIncomingItem"
+      }
+    },
+    {
+      "id": "fb10c0bc-49bc-47b4-8d7f-9088db14e9b1",
+      "name": "Respond Sheet Edit Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        528,
+        960
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 502
+        },
+        "respondBody": {
+          "error": "edit_error",
+          "message": "Could not apply Google Sheet edit to SmartLead DB"
+        },
+        "respondWith": "json"
+      }
+    }
+  ],
+  "connections": {
+    "Receive Lead Entry Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Order and Lead Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Order and Lead Fields": {
+      "main": [
+        [
+          {
+            "node": "Ingest Lead to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingest Lead to Google Sheet": {
+      "main": [
+        [
+          {
+            "node": "Verify Google Sheet Stored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Google Sheet Stored": {
+      "main": [
+        [
+          {
+            "node": "Mark Google Sheet Synced",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Google Sheet Sync Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 30 Seconds Sync": {
+      "main": [
+        [
+          {
+            "node": "Build 30s Sync Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build 30s Sync Request": {
+      "main": [
+        [
+          {
+            "node": "Run 30s Sheet & Website Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive Sheet Feed Request": {
+      "main": [
+        [
+          {
+            "node": "Fetch Sheet Feed From SmartLead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Sheet Feed From SmartLead": {
+      "main": [
+        [
+          {
+            "node": "Respond Sheet Feed OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Sheet Feed Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive Sheet Edit Webhook": {
+      "main": [
+        [
+          {
+            "node": "Forward Sheet Edit to SmartLead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forward Sheet Edit to SmartLead": {
+      "main": [
+        [
+          {
+            "node": "Respond Sheet Edit OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Sheet Edit Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  },
+  "nodeGroups": [
+    {
+      "id": "ae5b7d42-d465-4f32-99cb-4bdff334a676",
+      "name": "Extract, Store and Verify Lead",
+      "nodeNames": [
+        "Extract Order and Lead Fields",
+        "Ingest Lead to Google Sheet",
+        "Verify Google Sheet Stored",
+        "Mark Google Sheet Synced",
+        "Handle Google Sheet Sync Error"
+      ],
+      "description": "Extracts Hot/Warm/Cold & 9 order fields, ingests into SmartLead + Google Sheets, and handles sync success or failure."
+    },
+    {
+      "id": "f45c7af2-2894-4c5b-9719-f5f07c66eaa7",
+      "name": "30s Bidirectional Auto-Sync",
+      "nodeNames": [
+        "Build 30s Sync Request",
+        "Run 30s Sheet & Website Sync"
+      ],
+      "description": "Runs every 30 seconds to keep OpenWA, SmartLead DB, Google Sheet (gid=0), and Website synchronized two-way."
+    },
+    {
+      "id": "e9ee725b-ee88-46b5-8c3f-75af2c8436a5",
+      "name": "Google Sheet 30s Pull Feed",
+      "nodeNames": [
+        "Fetch Sheet Feed From SmartLead",
+        "Respond Sheet Feed OK",
+        "Respond Sheet Feed Error"
+      ],
+      "description": "Serves fresh WhatsApp leads, messages, and millisecond analysis to Google Sheets via tunnel every 30s."
+    },
+    {
+      "id": "da26da45-ef5f-45d1-9a96-7bc0cb545ad5",
+      "name": "Google Sheet Manual Edit Webhook",
+      "nodeNames": [
+        "Forward Sheet Edit to SmartLead",
+        "Respond Sheet Edit OK",
+        "Respond Sheet Edit Error"
+      ],
+      "description": "Pushes manual Google Sheet cell edits back into SmartLead DB and Website immediately."
+    }
+  ]
+}

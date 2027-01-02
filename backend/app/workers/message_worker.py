@@ -12,6 +12,7 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+import time
 from typing import Any
 
 from app.config import settings
@@ -20,8 +21,10 @@ from app.logging_utils import configure_logging
 from app.schemas import GeminiAnalysis, LeadDetails, MarketingAnalysis
 from app.services.env_sync import refresh_settings_if_env_changed
 from app.services.excel_online import ExcelPersonalAccountError, excel_online_service
+from app.services.excel_workbook import upsert_lead_entry_to_excel
 from app.services.freemodel import trigger_cloud_workflow
 from app.services.gemini import gemini_service
+from app.services.lead_extractor import extract_lead_order_fields
 from app.services.memory import (
     get_customer_memory,
     get_recent_messages,
@@ -36,7 +39,7 @@ from app.services.scoring import (
     compute_marketing_score,
     followup_plan_for,
 )
-from app.services.sheets import notify_n8n
+from app.services.sheets import notify_n8n, record_analysis_metrics, sync_google_sheet_bidirectional
 from app.services.takeover import (
     _to_utc_datetime,
     is_chat_paused,
@@ -267,6 +270,44 @@ def _demo_text_analysis(body: str) -> GeminiAnalysis:
     )
 
 
+async def _resolve_event_identity(
+    conn: Any,
+    raw_event: dict[str, Any],
+    phone_val: str,
+    name_val: str | None,
+    *,
+    is_outbound: bool,
+) -> tuple[str, str | None]:
+    from app.services.openwa_sync import (
+        choose_best_customer_name,
+        is_lid_jid,
+        rehome_lid_contact_in_db,
+        resolve_openwa_identity,
+    )
+
+    chat_hint = str(raw_event.get("openwa_chat_id") or "")
+    phone = str(phone_val or "").strip()
+    name = choose_best_customer_name(name_val, phone=phone)
+    is_openwa = raw_event.get("source_provider") == "openwa" or bool(chat_hint) or is_lid_jid(phone)
+
+    if is_openwa and (is_lid_jid(phone) or name is None):
+        ident = await resolve_openwa_identity(
+            chat_hint or phone,
+            phone_hint=None if is_lid_jid(phone) else phone,
+            name_hint=name,
+            is_outbound=is_outbound,
+        )
+        r_phone = str(ident.get("phone") or "").strip()
+        if r_phone:
+            if (is_lid_jid(phone) or is_lid_jid(chat_hint)) and r_phone.startswith("+"):
+                await rehome_lid_contact_in_db(conn, chat_hint or phone, r_phone, best_name=ident.get("name"))
+            phone = r_phone
+        name = choose_best_customer_name(ident.get("name"), name, phone=phone)
+    elif is_openwa and is_lid_jid(chat_hint) and phone.startswith("+"):
+        await rehome_lid_contact_in_db(conn, chat_hint, phone, best_name=name)
+    return phone, name
+
+
 async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
     msg = raw_event.get("whatsappInboundMessage") or raw_event.get("data") or {}
     from_phone = str(msg.get("from") or "")
@@ -274,7 +315,9 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
         logger.warning("Inbound webhook missing 'from' field")
         return
     customer_profile = msg.get("customerProfile") or {}
-    name = customer_profile.get("name")
+    from_phone, name = await _resolve_event_identity(
+        conn, raw_event, from_phone, customer_profile.get("name"), is_outbound=False
+    )
     wamid = msg.get("wamid") or msg.get("id")
     body, msg_type = _extract_body(msg)
     sent_at = _parse_ts(msg.get("sendTime") or msg.get("timestamp"))
@@ -379,10 +422,14 @@ async def _handle_echo(conn: Any, raw_event: dict[str, Any]) -> None:
     if not to_phone:
         logger.warning("Echo webhook missing 'to' field")
         return
+    customer_profile = msg.get("customerProfile") or {}
+    to_phone, customer_name = await _resolve_event_identity(
+        conn, raw_event, to_phone, customer_profile.get("name"), is_outbound=True
+    )
     wamid = msg.get("wamid") or msg.get("id")
     body, msg_type = _extract_body(msg)
     sent_at = _parse_ts(msg.get("sendTime") or msg.get("createTime") or msg.get("timestamp"))
-    contact_id = await _upsert_contact(conn, to_phone)
+    contact_id = await _upsert_contact(conn, to_phone, customer_name)
 
     async with conn.cursor() as cur:
         await cur.execute(
@@ -739,25 +786,40 @@ def _demo_marketing_analysis(text: str) -> MarketingAnalysis:
         "refund",
         "damaged",
         "complaint",
+        "quality",
+        "courier",
+        "enquiry",
+        "inquiry",
+        "query",
     )
     lower = text.lower()
     if not any(w in lower for w in words):
         return MarketingAnalysis(is_marketing=False)
     demo = _demo_text_analysis(text)
     ld = demo.lead_details
+    extracted = extract_lead_order_fields(text)
     urgency: Any = "low"
     if ld.asks_to_order_or_pay or any(u in lower for u in ("urgent", "asap", "friday", "tomorrow", "refund", "damaged")):
         urgency = "high"
     elif ld.asks_price or ld.asks_customisation or demo.intent in ("pricing", "quote", "custom_order"):
         urgency = "medium"
+    elif extracted.get("urgency") in ("low", "medium", "high"):
+        urgency = extracted["urgency"]
     return MarketingAnalysis(
         is_marketing=True,
         intent=demo.intent,
         sentiment=demo.sentiment,
-        product_interest=ld.product_interest,
+        client_name=extracted.get("client_name"),
+        sender_name=extracted.get("sender_name"),
+        product_interest=ld.product_interest or extracted.get("service_needed"),
+        service_needed=extracted.get("service_needed") or ld.product_interest,
         urgency=urgency,
-        quantity=ld.quantity,
-        target_date=ld.target_date,
+        quantity=ld.quantity or extracted.get("order_quantity"),
+        order_size=extracted.get("order_size"),
+        rate=extracted.get("rate"),
+        quality=extracted.get("quality"),
+        target_date=ld.target_date or extracted.get("time_due"),
+        delivery_through=extracted.get("delivery_through"),
         asks_price=ld.asks_price,
         asks_customisation=ld.asks_customisation,
         asks_to_order_or_pay=ld.asks_to_order_or_pay,
@@ -767,6 +829,7 @@ def _demo_marketing_analysis(text: str) -> MarketingAnalysis:
 
 
 async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None:
+    t0 = time.perf_counter()
     contact_id = payload["contact_id"]
     thread = await get_recent_messages(conn, contact_id, limit=12)
     customer = [m["body"] for m in thread if m["direction"] == "inbound"]
@@ -787,9 +850,25 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
     score, next_followup_at = compute_marketing_score(analysis, "\n".join(customer[-3:]))
     plan = followup_plan_for(score)
 
+    combined_customer_text = "\n".join(customer[-4:])
     async with conn.cursor() as cur:
+        await cur.execute("SELECT phone, name FROM contacts WHERE id = %s", (contact_id,))
+        contact_row = await cur.fetchone() or {}
         await cur.execute("SELECT score FROM leads WHERE contact_id = %s", (contact_id,))
         before = await cur.fetchone()
+
+    sender_name = str(analysis.sender_name or contact_row.get("name") or "").strip() or None
+    fallback_fields = extract_lead_order_fields(combined_customer_text, sender_name=sender_name)
+    client_name = analysis.client_name or fallback_fields.get("client_name") or sender_name
+    service_needed = analysis.service_needed or analysis.product_interest or fallback_fields.get("service_needed")
+    quantity_val = analysis.quantity or fallback_fields.get("order_quantity")
+    order_size_val = analysis.order_size or fallback_fields.get("order_size")
+    rate_val = analysis.rate or fallback_fields.get("rate")
+    quality_val = analysis.quality or fallback_fields.get("quality")
+    target_date_val = analysis.target_date or fallback_fields.get("time_due")
+    delivery_val = analysis.delivery_through or fallback_fields.get("delivery_through")
+
+    async with conn.cursor() as cur:
 
         rank = {"Cold": 0, "Warm": 1, "Hot": 2}
         previous = before["score"] if before else None
@@ -818,17 +897,26 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
         await cur.execute(
             """
             INSERT INTO leads (
-                contact_id, source, score, followup_plan, product_interest, quantity, target_date,
-                latest_intent, latest_sentiment, keywords, urgency, insight_summary,
-                next_followup_at, message_count, inbound_count, outbound_count, last_interaction_at
+                contact_id, source, score, followup_plan, product_interest, service_needed,
+                client_name, sender_name, quantity, order_size, rate, quality,
+                target_date, delivery_through, latest_intent, latest_sentiment, keywords,
+                urgency, insight_summary, next_followup_at,
+                message_count, inbound_count, outbound_count, last_interaction_at
             )
-            VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (contact_id) DO UPDATE SET
                 score = EXCLUDED.score,
                 followup_plan = EXCLUDED.followup_plan,
                 product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
+                service_needed = COALESCE(EXCLUDED.service_needed, leads.service_needed),
+                client_name = COALESCE(EXCLUDED.client_name, leads.client_name),
+                sender_name = COALESCE(EXCLUDED.sender_name, leads.sender_name),
                 quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
+                order_size = COALESCE(EXCLUDED.order_size, leads.order_size),
+                rate = COALESCE(EXCLUDED.rate, leads.rate),
+                quality = COALESCE(EXCLUDED.quality, leads.quality),
                 target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
+                delivery_through = COALESCE(EXCLUDED.delivery_through, leads.delivery_through),
                 latest_intent = EXCLUDED.latest_intent,
                 latest_sentiment = EXCLUDED.latest_sentiment,
                 keywords = EXCLUDED.keywords,
@@ -845,9 +933,16 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
                 contact_id,
                 score,
                 plan,
-                analysis.product_interest,
-                analysis.quantity,
-                analysis.target_date,
+                analysis.product_interest or service_needed,
+                service_needed,
+                client_name,
+                sender_name,
+                quantity_val,
+                order_size_val,
+                rate_val,
+                quality_val,
+                target_date_val,
+                delivery_val,
                 analysis.intent,
                 analysis.sentiment,
                 analysis.keywords,
@@ -902,7 +997,54 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
             },
         )
 
+    if settings.google_sheet_auto_sync_enabled and settings.google_sheet_id.strip():
+        try:
+            await record_analysis_metrics(
+                conn,
+                analysis_ms=(time.perf_counter() - t0) * 1000.0,
+                phone=str(contact_row.get("phone") or ""),
+                score=score,
+                service_needed=str(service_needed or "Inquiry"),
+                message_preview=combined_customer_text[:120],
+                source="worker_marketing",
+            )
+            await conn.commit()
+            await sync_google_sheet_bidirectional(conn, force_push=True, pull_edits=False)
+        except Exception as exc:
+            logger.warning("Google Sheet immediate sync skipped: %s", exc)
+
     if settings.excel_sync_enabled:
+        try:
+            latest_msg = thread[-1]
+            upsert_lead_entry_to_excel(
+                lead_row={
+                    "score": score,
+                    "client_name": client_name,
+                    "sender_name": sender_name,
+                    "phone": contact_row.get("phone"),
+                    "order_quantity": quantity_val,
+                    "rate": rate_val,
+                    "quality": quality_val,
+                    "time_due": target_date_val,
+                    "order_size": order_size_val,
+                    "service_needed": service_needed,
+                    "delivery_through": delivery_val,
+                    "urgency": analysis.urgency,
+                    "intent": analysis.intent,
+                    "insight_summary": analysis.summary,
+                    "last_message": latest_msg.get("body") or "",
+                },
+                message_row={
+                    "message_id": str(latest_msg.get("wamid") or latest_msg.get("id") or ""),
+                    "body": latest_msg.get("body") or "",
+                    "direction": latest_msg.get("direction") or "inbound",
+                    "raw_type": latest_msg.get("raw_type") or "text",
+                    "sent_at": latest_msg.get("sent_at"),
+                },
+            )
+        except Exception as exc:
+            logger.warning("Local Excel lead sync skipped: %s", exc)
+
         async with conn.cursor() as cur:
             await cur.execute(
                 """
@@ -1186,6 +1328,94 @@ async def dispatch_job(conn: Any, job: dict[str, Any]) -> None:
         raise ValueError(f"Unknown job type: {job_type}")
 
 
+async def _maybe_catchup_openwa(last_sync_at: float, interval_seconds: float = 12.0) -> float:
+    import time
+    from app.services.openwa import OpenWAClient
+    from app.services.openwa_sync import ensure_direct_smartlead_webhook, sync_openwa_recent_messages
+
+    if not settings.openwa_api_key.strip():
+        return last_sync_at
+    now = time.monotonic()
+    if last_sync_at > 0 and (now - last_sync_at) < interval_seconds:
+        return last_sync_at
+
+    is_first = last_sync_at == 0.0
+    try:
+        client = OpenWAClient()
+        sid = await client.resolve_session_id()
+        await ensure_direct_smartlead_webhook(client, sid)
+        async with pool.connection() as conn:
+            res = await sync_openwa_recent_messages(
+                conn,
+                chat_limit=20 if is_first else 6,
+                messages_per_chat=25 if is_first else 12,
+                analyze=True,
+                max_age_days=14,
+                only_changed=not is_first,
+                redrive_failures=is_first,
+                live_recent_cutoff_hours=24,
+                client=client,
+            )
+            if res.get("messages_inserted") or res.get("contacts_repaired"):
+                logger.info(
+                    "OpenWA catch-up sync: %s inserted, %s repaired",
+                    res.get("messages_inserted", 0),
+                    res.get("contacts_repaired", 0),
+                )
+    except Exception as exc:
+        logger.debug("OpenWA catch-up sync cycle skipped: %s", type(exc).__name__)
+    return now
+
+
+async def _maybe_daily_sheet_rollover(last_check_at: float, interval_seconds: float = 60.0) -> float:
+    import time
+    from app.services.sheet_verification import ensure_daily_rollover_if_due
+
+    now = time.monotonic()
+    if last_check_at > 0 and (now - last_check_at) < interval_seconds:
+        return last_check_at
+    try:
+        async with pool.connection() as conn:
+            res = await ensure_daily_rollover_if_due(conn)
+            if res.get("rolled_over"):
+                diff = res.get("diff") or {}
+                logger.info(
+                    "Daily Google Sheet verification rollover complete: old=%s (%s leads) -> new=%s (%s leads)",
+                    diff.get("old_date"),
+                    diff.get("old_lead_count", 0),
+                    diff.get("new_date"),
+                    diff.get("new_lead_count", 0),
+                )
+    except Exception as exc:
+        logger.debug("Daily sheet rollover check skipped: %s", type(exc).__name__)
+    return now
+
+
+async def _maybe_sync_google_sheet(last_sync_at: float) -> float:
+    import time
+
+    if not settings.google_sheet_auto_sync_enabled or not settings.google_sheet_id.strip():
+        return last_sync_at
+    interval_seconds = float(settings.effective_sheet_sync_interval)
+    now = time.monotonic()
+    if last_sync_at > 0 and (now - last_sync_at) < interval_seconds:
+        return last_sync_at
+    try:
+        async with pool.connection() as conn:
+            res = await sync_google_sheet_bidirectional(conn, force_push=False, pull_edits=True)
+            if res.get("sheet_edits_applied") or res.get("status") == "synced":
+                logger.info(
+                    "Google Sheet 2-way sync (%s): %s leads, %s messages, %s sheet edits pulled",
+                    res.get("transport"),
+                    res.get("rows_synced", 0),
+                    res.get("messages_synced", 0),
+                    res.get("sheet_edits_applied", 0),
+                )
+    except Exception as exc:
+        logger.debug("Google Sheet sync cycle skipped: %s", type(exc).__name__)
+    return now
+
+
 async def run_worker(poll_interval: float = 1.5) -> None:
     configure_logging(settings.log_level)
     await pool.open()
@@ -1196,13 +1426,26 @@ async def run_worker(poll_interval: float = 1.5) -> None:
         settings.observe_only_mode,
         poll_interval,
     )
+    last_openwa_sync = 0.0
+    last_daily_rollover = 0.0
+    last_sheet_sync = 0.0
     try:
         while True:
             refresh_settings_if_env_changed()
+            last_openwa_sync = await _maybe_catchup_openwa(last_openwa_sync)
+            last_daily_rollover = await _maybe_daily_sheet_rollover(last_daily_rollover)
+            last_sheet_sync = await _maybe_sync_google_sheet(last_sheet_sync)
             job = None
-            async with pool.connection() as conn:
-                job = await _claim_next_job(conn)
-                await conn.commit()
+            try:
+                async with pool.connection() as conn:
+                    job = await _claim_next_job(conn)
+                    await conn.commit()
+            except Exception as exc:
+                if "locked" in str(exc).lower():
+                    logger.warning("Transient SQLite lock while claiming job; retrying shortly.")
+                    await asyncio.sleep(1.0)
+                    continue
+                raise
 
             if not job:
                 await asyncio.sleep(poll_interval)

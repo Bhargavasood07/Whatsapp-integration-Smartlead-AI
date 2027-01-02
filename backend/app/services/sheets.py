@@ -1,75 +1,1125 @@
-"""Google Sheets CRM sync helper & n8n webhook notification service."""
+"""Google Sheets CRM two-way sync, live analysis, and n8n webhook notification service."""
+
+from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import inspect
+import json
 import logging
 from pathlib import Path
+import re
+import time
 from typing import Any
 
 import httpx
 
 from app.config import settings
+from app.services.lead_extractor import extract_lead_order_fields
+from app.services.scoring import followup_plan_for
 
 logger = logging.getLogger(__name__)
 
-SHEET_HEADERS = [
+_SHEET_SYNC_LOCK = asyncio.Lock()
+
+SHEET_LEAD_HEADERS: tuple[str, ...] = (
     "Lead ID",
-    "Phone",
-    "Name",
-    "Score",
+    "Lead Score",
+    "Client Name",
+    "Sender Name",
+    "Phone Number",
+    "Order Quantity",
+    "Rate",
+    "Quality",
+    "Time Due",
+    "Size of Order",
+    "Service Needed",
+    "Delivery Through",
     "Stage",
-    "Product Interest",
-    "Quantity",
-    "Target Date",
-    "Opted Out",
-    "Next Follow-up",
-    "Notes",
+    "Urgency",
+    "Intent",
+    "Follow-up Status",
+    "Summary / Notes",
+    "Last Message",
     "Updated At",
-]
+)
+
+SHEET_MESSAGE_HEADERS: tuple[str, ...] = (
+    "Message ID",
+    "Customer Name",
+    "Phone Number",
+    "Message",
+    "Message Type",
+    "Direction",
+    "Received At",
+    "Lead Score",
+    "Order Quantity",
+    "Rate",
+    "Quality",
+    "Time Due",
+    "Size of Order",
+    "Service Needed",
+    "Delivery Through",
+    "Sync Status",
+)
+
+SHEET_ANALYTICS_HEADERS: tuple[str, ...] = ("Metric", "Value", "Detail")
+
+# Backward compatibility export for legacy callers
+SHEET_HEADERS = list(SHEET_LEAD_HEADERS)
+
+_EDITABLE_SHEET_TO_DB: dict[str, tuple[str, str | None]] = {
+    "Lead Score": ("score", "score"),
+    "Client Name": ("client_name", None),
+    "Sender Name": ("sender_name", None),
+    "Order Quantity": ("quantity", None),
+    "Rate": ("rate", None),
+    "Quality": ("quality", None),
+    "Time Due": ("target_date", None),
+    "Size of Order": ("order_size", None),
+    "Service Needed": ("service_needed", None),
+    "Delivery Through": ("delivery_through", None),
+    "Stage": ("stage", "stage"),
+    "Follow-up Status": ("followup_status", "followup_status"),
+    "Summary / Notes": ("notes", None),
+}
+
+_VALID_SCORES = {"Hot", "Warm", "Cold"}
+_VALID_STAGES = {"Interested", "Negotiating", "Converted", "Lost"}
+_VALID_FOLLOWUPS = {"pending", "scheduled", "completed", "overdue"}
+_SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
+
+
+def extract_google_sheet_id(raw: str) -> str:
+    """Extract spreadsheet ID from a Google Sheets URL or return trimmed ID."""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    m = _SHEET_ID_RE.search(val)
+    if m:
+        return m.group(1)
+    return val
+
+
+def _clean_text(val: Any) -> str:
+    if val is None:
+        return ""
+    txt = str(val).strip()
+    return "" if txt == "-" else txt
+
+
+def _format_ts(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return str(val)[:32]
+
+
+def _service_account_path() -> Path:
+    raw = Path(settings.google_service_account_file)
+    if raw.is_absolute():
+        return raw
+    backend_dir = Path(__file__).resolve().parents[2]
+    for candidate in (Path.cwd() / raw, backend_dir.parent / raw, backend_dir / raw):
+        if candidate.exists():
+            return candidate
+    return backend_dir.parent / raw
+
+
+def get_sheets_transport_info() -> dict[str, Any]:
+    """Describe active runtime transport for autonomous Google Sheet sync."""
+    sheet_id = extract_google_sheet_id(settings.google_sheet_id)
+    sa_path = _service_account_path()
+    sa_email = ""
+    if sa_path.exists():
+        try:
+            data = json.loads(sa_path.read_text(encoding="utf-8"))
+            sa_email = str(data.get("client_email") or "")
+        except Exception:
+            sa_email = ""
+
+    if not sheet_id:
+        transport = "unconfigured"
+    elif sa_path.exists():
+        transport = "service_account"
+    elif settings.google_apps_script_url.strip():
+        transport = "apps_script"
+    else:
+        transport = "needs_runtime_bridge"
+
+    return {
+        "google_sheet_id": sheet_id,
+        "google_sheet_url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid=0#gid=0" if sheet_id else "",
+        "lead_tab": settings.google_sheet_tab or "WhatsAppLeads",
+        "messages_tab": settings.google_sheet_messages_tab or "WhatsAppMessages",
+        "analytics_tab": settings.google_sheet_analytics_tab or "AnalyticsSummary",
+        "old_tab": settings.google_sheet_old_tab or "OldSheetSnapshot",
+        "verification_tab": settings.google_sheet_verification_tab or "VerificationHistory",
+        "transport": transport,
+        "service_account_configured": sa_path.exists(),
+        "service_account_path": str(sa_path),
+        "service_account_email": sa_email,
+        "apps_script_configured": bool(settings.google_apps_script_url.strip()),
+        "auto_sync_enabled": bool(settings.google_sheet_auto_sync_enabled),
+        "sync_interval_seconds": settings.effective_sheet_sync_interval,
+        "dashboard_refresh_seconds": settings.effective_dashboard_refresh_seconds,
+        "excel_sync_enabled": bool(settings.excel_sync_enabled),
+    }
 
 
 def format_lead_row(lead: dict[str, Any]) -> list[str]:
+    """Format a lead dictionary into canonical 19-column Google Sheet row order."""
+    score = _clean_text(lead.get("score") or lead.get("Lead Score")) or "Cold"
+    client_name = (
+        _clean_text(lead.get("client_name") or lead.get("Client Name"))
+        or _clean_text(lead.get("name"))
+        or _clean_text(lead.get("sender_name"))
+        or _clean_text(lead.get("phone"))
+    )
+    sender_name = (
+        _clean_text(lead.get("sender_name") or lead.get("Sender Name"))
+        or _clean_text(lead.get("name"))
+        or _clean_text(lead.get("phone"))
+    )
+    notes_or_summary = (
+        _clean_text(lead.get("notes"))
+        or _clean_text(lead.get("insight_summary"))
+        or _clean_text(lead.get("summary"))
+        or _clean_text(lead.get("Summary / Notes"))
+    )
+    service_needed = (
+        _clean_text(lead.get("service_needed") or lead.get("Service Needed"))
+        or _clean_text(lead.get("product_interest"))
+    )
     return [
-        str(lead.get("id", "")),
-        str(lead.get("phone", "")),
-        str(lead.get("name") or ""),
-        str(lead.get("score", "Cold")),
-        str(lead.get("stage", "New")),
-        str(lead.get("product_interest") or ""),
-        str(lead.get("quantity") or ""),
-        str(lead.get("target_date") or ""),
-        str(bool(lead.get("opted_out", False))),
-        str(lead.get("next_followup_at") or ""),
-        str(lead.get("notes") or ""),
-        str(lead.get("updated_at") or ""),
+        _clean_text(lead.get("id") or lead.get("Lead ID")),
+        score,
+        client_name,
+        sender_name,
+        _clean_text(lead.get("phone") or lead.get("Phone Number")),
+        _clean_text(lead.get("quantity") or lead.get("order_quantity") or lead.get("Order Quantity")),
+        _clean_text(lead.get("rate") or lead.get("Rate")),
+        _clean_text(lead.get("quality") or lead.get("Quality")),
+        _clean_text(lead.get("target_date") or lead.get("time_due") or lead.get("Time Due")),
+        _clean_text(lead.get("order_size") or lead.get("Size of Order")),
+        service_needed,
+        _clean_text(lead.get("delivery_through") or lead.get("Delivery Through")),
+        _clean_text(lead.get("stage") or lead.get("Stage")) or "Interested",
+        _clean_text(lead.get("urgency") or lead.get("Urgency")) or (
+            "high" if score == "Hot" else ("medium" if score == "Warm" else "low")
+        ),
+        _clean_text(lead.get("latest_intent") or lead.get("intent") or lead.get("Intent")),
+        _clean_text(lead.get("followup_status") or lead.get("Follow-up Status")) or "pending",
+        notes_or_summary,
+        _clean_text(lead.get("last_message_body") or lead.get("last_message") or lead.get("Last Message"))[:500],
+        _format_ts(lead.get("updated_at") or lead.get("last_interaction_at") or lead.get("Updated At")),
     ]
 
 
-def sync_leads_to_sheet_sync(leads: list[dict[str, Any]]) -> int:
-    """Writes lead rows to Google Sheets using a service account (returns row count)."""
-    if not settings.google_sheet_id:
-        logger.info("GOOGLE_SHEET_ID not configured; skipping direct Sheets sync.")
-        return 0
-    cred_path = Path(settings.google_service_account_file)
-    if not cred_path.exists():
-        logger.warning("Service account file not found at %s; skipping Sheets sync.", cred_path)
-        return 0
+def lead_dict_from_db_row(lead: dict[str, Any]) -> dict[str, str]:
+    vals = format_lead_row(lead)
+    return {SHEET_LEAD_HEADERS[i]: vals[i] for i in range(len(SHEET_LEAD_HEADERS))}
 
+
+def message_dict_from_db_row(msg: dict[str, Any]) -> dict[str, str]:
+    score = _clean_text(msg.get("lead_score") or msg.get("score")) or "Cold"
+    sync_label = _clean_text(msg.get("sheet_sync_status") or msg.get("sync_status")) or "Synced to DB"
+    return {
+        "Message ID": _clean_text(msg.get("wamid") or msg.get("id")),
+        "Customer Name": (
+            _clean_text(msg.get("customer_name"))
+            or _clean_text(msg.get("client_name"))
+            or _clean_text(msg.get("sender_name"))
+            or _clean_text(msg.get("phone"))
+        ),
+        "Phone Number": _clean_text(msg.get("phone")),
+        "Message": _clean_text(msg.get("body"))[:1000],
+        "Message Type": _clean_text(msg.get("raw_type")) or "text",
+        "Direction": _clean_text(msg.get("direction")) or "inbound",
+        "Received At": _format_ts(msg.get("sent_at")),
+        "Lead Score": score,
+        "Order Quantity": _clean_text(msg.get("quantity")),
+        "Rate": _clean_text(msg.get("rate")),
+        "Quality": _clean_text(msg.get("quality")),
+        "Time Due": _clean_text(msg.get("target_date")),
+        "Size of Order": _clean_text(msg.get("order_size")),
+        "Service Needed": _clean_text(msg.get("service_needed") or msg.get("product_interest")),
+        "Delivery Through": _clean_text(msg.get("delivery_through")),
+        "Sync Status": sync_label,
+    }
+
+
+def build_analytics_matrix(
+    leads: list[dict[str, str]],
+    messages_count: int,
+    *,
+    synced_at_str: str | None = None,
+) -> list[list[str]]:
+    """Build AnalyticsSummary rows combining live Google Sheet formulas & summary metrics."""
+    ts = synced_at_str or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lead_tab = settings.google_sheet_tab or "WhatsAppLeads"
+    msg_tab = settings.google_sheet_messages_tab or "WhatsAppMessages"
+    q_lead = f"'{lead_tab}'" if " " in lead_tab else lead_tab
+    q_msg = f"'{msg_tab}'" if " " in msg_tab else msg_tab
+
+    rows: list[list[str]] = [
+        ["Last Auto-Synced At", ts, "2-Way Sync <= 30s (WhatsApp <-> DB <-> Google Sheet <-> Website)"],
+        ["Total WhatsApp Leads", f"=COUNTA({q_lead}!A2:A)", f"Live cached count: {len(leads)}"],
+        ["Hot Leads (Priority Follow-up)", f'=COUNTIF({q_lead}!B2:B,"Hot")', "Urgent / Order / Payment ready"],
+        ["Warm Leads (Regular Follow-up)", f'=COUNTIF({q_lead}!B2:B,"Warm")', "Pricing / Quotation / Custom inquiries"],
+        ["Cold Leads (Long-Term Nurturing)", f'=COUNTIF({q_lead}!B2:B,"Cold")', "Catalog / Greeting / General chats"],
+        ["Converted Leads", f'=COUNTIF({q_lead}!M2:M,"Converted")', "Orders won"],
+        ["Negotiating Leads", f'=COUNTIF({q_lead}!M2:M,"Negotiating")', "Active discussions"],
+        ["Pending Follow-ups", f'=COUNTIF({q_lead}!P2:P,"pending")', "Need owner follow-up"],
+        ["Total Logged WhatsApp Messages", f"=COUNTA({q_msg}!A2:A)", f"Live cached count: {messages_count}"],
+        ["--- Service Needed Breakdown ---", "Lead Count", "Live DB/Sheet Analysis"],
+    ]
+    svc_counts = Counter((r.get("Service Needed") or "Unspecified") for r in leads)
+    for svc, cnt in svc_counts.most_common(12):
+        rows.append([svc, str(cnt), "Service Needed"])
+
+    rows.append(["--- Delivery Through Breakdown ---", "Lead Count", "Live DB/Sheet Analysis"])
+    dlv_counts = Counter((r.get("Delivery Through") or "Not Specified") for r in leads)
+    for dlv, cnt in dlv_counts.most_common(12):
+        rows.append([dlv, str(cnt), "Delivery Mode"])
+    return rows
+
+
+def analyze_lead_dicts(
+    lead_dicts: list[dict[str, str]],
+    message_dicts: list[dict[str, str]],
+    *,
+    sync_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build structured dashboard analytics directly from Google Sheet canonical rows."""
+    info = get_sheets_transport_info()
+    score_counts = Counter(str(r.get("Lead Score") or "Cold") for r in lead_dicts)
+    stage_counts = Counter(str(r.get("Stage") or "Interested") for r in lead_dicts)
+    service_counts = Counter(str(r.get("Service Needed") or "").strip() or "Unspecified" for r in lead_dicts)
+    delivery_counts = Counter(str(r.get("Delivery Through") or "").strip() or "Not Specified" for r in lead_dicts)
+    quality_counts = Counter(str(r.get("Quality") or "").strip() or "Standard / Unspecified" for r in lead_dicts)
+
+    urgent_leads = [
+        {
+            "Client Name": r.get("Client Name") or r.get("Sender Name") or r.get("Phone Number"),
+            "Phone Number": r.get("Phone Number"),
+            "Lead Score": r.get("Lead Score"),
+            "Order Quantity": r.get("Order Quantity") or "-",
+            "Rate": r.get("Rate") or "-",
+            "Time Due": r.get("Time Due") or "-",
+            "Service Needed": r.get("Service Needed") or "-",
+            "Delivery Through": r.get("Delivery Through") or "-",
+        }
+        for r in lead_dicts
+        if str(r.get("Lead Score")) == "Hot" or str(r.get("Time Due") or "").strip()
+    ]
+
+    tracked_fields = (
+        "Order Quantity",
+        "Rate",
+        "Quality",
+        "Client Name",
+        "Sender Name",
+        "Time Due",
+        "Size of Order",
+        "Service Needed",
+        "Delivery Through",
+    )
+    coverage = {
+        f: sum(1 for r in lead_dicts if str(r.get(f) or "").strip() != "")
+        for f in tracked_fields
+    }
+
+    return {
+        **info,
+        "total_leads": len(lead_dicts),
+        "total_messages": len(message_dicts),
+        "hot_count": score_counts.get("Hot", 0),
+        "warm_count": score_counts.get("Warm", 0),
+        "cold_count": score_counts.get("Cold", 0),
+        "converted_count": stage_counts.get("Converted", 0),
+        "by_score": dict(score_counts),
+        "by_stage": dict(stage_counts),
+        "by_service": dict(service_counts.most_common(12)),
+        "by_delivery": dict(delivery_counts.most_common(12)),
+        "by_quality": dict(quality_counts.most_common(12)),
+        "field_coverage": coverage,
+        "urgent_leads": urgent_leads[:25],
+        "rows": lead_dicts,
+        "recent_messages": message_dicts[:100],
+        "sync_state": sync_state or {},
+        "last_analysis_metrics": (sync_state or {}).get("last_analysis_metrics") or {},
+    }
+
+
+async def record_analysis_metrics(
+    conn: Any,
+    *,
+    analysis_ms: float,
+    phone: str,
+    score: str,
+    service_needed: str,
+    message_preview: str,
+    source: str,
+) -> dict[str, Any]:
+    payload = {
+        "analysis_ms": round(float(analysis_ms), 2),
+        "analyzed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " UTC",
+        "phone": phone,
+        "score": score,
+        "service_needed": service_needed,
+        "message_preview": (message_preview or "")[:140],
+        "source": source,
+    }
+    await _set_setting_json(conn, "last_analysis_metrics", payload)
+    return payload
+
+
+async def get_last_analysis_metrics(conn: Any) -> dict[str, Any]:
+    return await _get_setting_json(conn, "last_analysis_metrics")
+
+
+async def fast_inline_ingest_message(
+    conn: Any,
+    *,
+    phone: str,
+    name: str | None,
+    body: str,
+    raw_type: str,
+    direction: str,
+    source: str,
+    wamid: str,
+    sent_at: Any,
+) -> float:
+    """Analyze & persist a real-time WhatsApp message in milliseconds for instant Website visibility."""
+    from app.workers.history_import import _canonical_phone, _parse_ts, _upsert_contact
+
+    t0 = time.perf_counter()
+    canonical_phone = _canonical_phone(phone) or phone
+    clean_body = (body or "").strip()
+    ts_val = _parse_ts(sent_at)
+    contact_id = await _upsert_contact(conn, canonical_phone, name)
+
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO messages (wamid, contact_id, direction, source, raw_type, body, delivery_status, sent_at)
+            VALUES (%s, %s, %s, %s, %s, %s, 'received', %s)
+            ON CONFLICT (wamid) DO NOTHING
+            """,
+            (
+                wamid,
+                contact_id,
+                direction,
+                source,
+                raw_type or "text",
+                clean_body,
+                ts_val,
+            ),
+        )
+
+    extracted = extract_lead_order_fields(clean_body, sender_name=name or None)
+    score = extracted["score"] if direction == "inbound" else "Warm"
+    plan = followup_plan_for(score)
+    service_needed = extracted["service_needed"]
+    client_name = extracted["client_name"] or name or canonical_phone
+    sender_name = extracted["sender_name"] or name or canonical_phone
+    intent = (
+        "custom_order"
+        if (extracted["order_quantity"] or extracted["quality"])
+        else ("pricing" if score == "Warm" else "greeting")
+    )
+    sentiment = "urgent" if score == "Hot" else ("positive" if score == "Warm" else "neutral")
+    summary = f"{score} lead ({service_needed}) analyzed in real time."
+
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT score FROM leads WHERE contact_id = %s", (contact_id,))
+        prev_lead = await cur.fetchone()
+        if prev_lead:
+            rank = {"Cold": 0, "Warm": 1, "Hot": 2}
+            prev_score = str(prev_lead.get("score") or "Cold")
+            if rank.get(prev_score, 0) > rank.get(score, 0):
+                score = prev_score
+                plan = followup_plan_for(score)
+
+        await cur.execute(
+            "SELECT COUNT(*) AS total_cnt, "
+            "SUM(CASE WHEN direction='inbound' THEN 1 ELSE 0 END) AS in_cnt, "
+            "SUM(CASE WHEN direction='outbound' THEN 1 ELSE 0 END) AS out_cnt "
+            "FROM messages WHERE contact_id = %s",
+            (contact_id,),
+        )
+        cnts = await cur.fetchone() or {}
+        total_cnt = max(1, int(cnts.get("total_cnt") or 0))
+        in_cnt = int(cnts.get("in_cnt") or (1 if direction == "inbound" else 0))
+        out_cnt = int(cnts.get("out_cnt") or (1 if direction == "outbound" else 0))
+
+        await cur.execute(
+            """
+            INSERT INTO leads (
+                contact_id, source, score, followup_plan,
+                product_interest, service_needed, client_name, sender_name,
+                quantity, order_size, rate, quality, target_date, delivery_through,
+                latest_intent, latest_sentiment, urgency, insight_summary,
+                message_count, inbound_count, outbound_count, last_interaction_at
+            )
+            VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (contact_id) DO UPDATE SET
+                score = CASE
+                    WHEN leads.score = 'Hot' OR EXCLUDED.score = 'Hot' THEN 'Hot'
+                    WHEN leads.score = 'Warm' OR EXCLUDED.score = 'Warm' THEN 'Warm'
+                    ELSE EXCLUDED.score
+                END,
+                followup_plan = EXCLUDED.followup_plan,
+                product_interest = COALESCE(NULLIF(EXCLUDED.service_needed, 'General WhatsApp Inquiry'), leads.product_interest, EXCLUDED.product_interest),
+                service_needed = COALESCE(NULLIF(EXCLUDED.service_needed, 'General WhatsApp Inquiry'), leads.service_needed, EXCLUDED.service_needed),
+                client_name = COALESCE(EXCLUDED.client_name, leads.client_name),
+                sender_name = COALESCE(EXCLUDED.sender_name, leads.sender_name),
+                quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
+                order_size = COALESCE(EXCLUDED.order_size, leads.order_size),
+                rate = COALESCE(EXCLUDED.rate, leads.rate),
+                quality = COALESCE(EXCLUDED.quality, leads.quality),
+                target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
+                delivery_through = COALESCE(EXCLUDED.delivery_through, leads.delivery_through),
+                latest_intent = EXCLUDED.latest_intent,
+                latest_sentiment = EXCLUDED.latest_sentiment,
+                urgency = EXCLUDED.urgency,
+                insight_summary = EXCLUDED.insight_summary,
+                message_count = EXCLUDED.message_count,
+                inbound_count = EXCLUDED.inbound_count,
+                outbound_count = EXCLUDED.outbound_count,
+                last_interaction_at = EXCLUDED.last_interaction_at,
+                updated_at = NOW()
+            """,
+            (
+                contact_id,
+                score,
+                plan,
+                service_needed,
+                service_needed,
+                client_name,
+                sender_name,
+                extracted["order_quantity"],
+                extracted["order_size"],
+                extracted["rate"],
+                extracted["quality"],
+                extracted["time_due"],
+                extracted["delivery_through"],
+                intent,
+                sentiment,
+                extracted["urgency"],
+                summary,
+                total_cnt,
+                in_cnt,
+                out_cnt,
+                ts_val,
+            ),
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    await record_analysis_metrics(
+        conn,
+        analysis_ms=elapsed_ms,
+        phone=canonical_phone,
+        score=score,
+        service_needed=service_needed,
+        message_preview=clean_body,
+        source=f"webhook:{direction}",
+    )
+    return elapsed_ms
+
+
+async def _get_setting_json(conn: Any, key: str) -> dict[str, Any]:
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT value FROM app_settings WHERE key = %s", (key,))
+            row = await cur.fetchone()
+        if row and isinstance(row.get("value"), dict):
+            return row["value"]
+        if row and isinstance(row.get("value"), str):
+            return json.loads(row["value"])
+    except Exception:
+        pass
+    return {}
+
+
+async def _set_setting_json(conn: Any, key: str, payload: dict[str, Any]) -> None:
+    encoded = json.dumps(payload, default=str)
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (%s, %s::jsonb, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """,
+            (key, encoded),
+        )
+
+
+async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Query DB leads and messages formatted for Google Sheet storage & dashboard analytics."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT
+                l.id, l.contact_id, c.phone, c.name, l.source, l.score, l.stage,
+                l.client_name, l.sender_name, l.product_interest, l.service_needed,
+                l.quantity, l.order_size, l.rate, l.quality, l.target_date,
+                l.delivery_through, l.latest_intent, l.latest_sentiment, l.urgency,
+                l.followup_status, l.insight_summary, l.notes, l.last_interaction_at,
+                l.last_synced_at, l.updated_at,
+                (
+                    SELECT m.body FROM messages m
+                    WHERE m.contact_id = l.contact_id
+                    ORDER BY m.sent_at DESC LIMIT 1
+                ) AS last_message_body
+            FROM leads l
+            JOIN contacts c ON c.id = l.contact_id
+            ORDER BY
+                CASE l.score WHEN 'Hot' THEN 1 WHEN 'Warm' THEN 2 ELSE 3 END,
+                COALESCE(l.last_interaction_at, l.updated_at) DESC
+            LIMIT 1000
+            """
+        )
+        raw_leads = await cur.fetchall()
+
+        await cur.execute(
+            """
+            SELECT
+                m.id, m.wamid, m.body, m.raw_type, m.direction, m.sent_at,
+                c.phone, c.name AS customer_name,
+                l.client_name, l.sender_name, l.score AS lead_score,
+                l.quantity, l.rate, l.quality, l.target_date, l.order_size,
+                l.service_needed, l.product_interest, l.delivery_through,
+                CASE WHEN l.last_synced_at IS NOT NULL THEN 'Synced to Google Sheet' ELSE 'Stored in DB' END AS sheet_sync_status
+            FROM messages m
+            JOIN contacts c ON c.id = m.contact_id
+            LEFT JOIN leads l ON l.contact_id = c.id
+            ORDER BY m.sent_at DESC
+            LIMIT 1000
+            """
+        )
+        raw_msgs = await cur.fetchall()
+
+    lead_dicts = [lead_dict_from_db_row(r) for r in raw_leads]
+    msg_dicts = [message_dict_from_db_row(m) for m in raw_msgs]
+    return lead_dicts, msg_dicts
+
+
+def _normalize_phone_key(phone: str) -> str:
+    raw = (phone or "").strip()
+    if "@lid" in raw.lower():
+        return raw.lower()
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    return f"+{digits}" if len(digits) >= 7 else raw
+
+
+async def apply_sheet_edits_to_db(
+    conn: Any,
+    sheet_rows: list[dict[str, Any]],
+    baseline_by_phone: dict[str, dict[str, str]] | None = None,
+) -> int:
+    """Apply manual edits (or new rows) from Google Sheet back into SmartLead DB."""
+    if not sheet_rows:
+        return 0
+    baseline = baseline_by_phone or {}
+    applied = 0
+
+    for row in sheet_rows:
+        lead_id = _clean_text(row.get("Lead ID"))
+        phone = _normalize_phone_key(_clean_text(row.get("Phone Number")))
+        if not lead_id and not phone:
+            continue
+
+        async with conn.cursor() as cur:
+            db_lead = None
+            if lead_id:
+                await cur.execute(
+                    """
+                    SELECT l.*, c.phone, c.name AS contact_name
+                    FROM leads l JOIN contacts c ON c.id = l.contact_id
+                    WHERE l.id = %s
+                    """,
+                    (lead_id,),
+                )
+                db_lead = await cur.fetchone()
+            if not db_lead and phone:
+                await cur.execute(
+                    """
+                    SELECT l.*, c.phone, c.name AS contact_name
+                    FROM leads l JOIN contacts c ON c.id = l.contact_id
+                    WHERE c.phone = %s
+                    """,
+                    (phone,),
+                )
+                db_lead = await cur.fetchone()
+
+        if not db_lead and phone:
+            # New lead manually typed into Google Sheet!
+            from app.workers.history_import import _upsert_contact
+
+            name_val = _clean_text(row.get("Client Name")) or _clean_text(row.get("Sender Name")) or None
+            cid = await _upsert_contact(conn, phone, name_val)
+            score_val = _clean_text(row.get("Lead Score"))
+            if score_val not in _VALID_SCORES:
+                score_val = "Warm"
+            stage_val = _clean_text(row.get("Stage"))
+            if stage_val not in _VALID_STAGES:
+                stage_val = "Interested"
+            fu_val = _clean_text(row.get("Follow-up Status")).lower()
+            if fu_val not in _VALID_FOLLOWUPS:
+                fu_val = "pending"
+            plan = followup_plan_for(score_val)
+            svc_val = _clean_text(row.get("Service Needed")) or "Google Sheet Entry"
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO leads (
+                        contact_id, source, score, stage, followup_status, followup_plan,
+                        client_name, sender_name, quantity, rate, quality, target_date,
+                        order_size, service_needed, product_interest, delivery_through,
+                        notes, last_synced_at
+                    )
+                    VALUES (%s, 'google_sheet', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (contact_id) DO NOTHING
+                    """,
+                    (
+                        cid,
+                        score_val,
+                        stage_val,
+                        fu_val,
+                        plan,
+                        _clean_text(row.get("Client Name")) or name_val,
+                        _clean_text(row.get("Sender Name")) or name_val,
+                        _clean_text(row.get("Order Quantity")) or None,
+                        _clean_text(row.get("Rate")) or None,
+                        _clean_text(row.get("Quality")) or None,
+                        _clean_text(row.get("Time Due")) or None,
+                        _clean_text(row.get("Size of Order")) or None,
+                        svc_val,
+                        svc_val,
+                        _clean_text(row.get("Delivery Through")) or None,
+                        _clean_text(row.get("Summary / Notes")) or None,
+                    ),
+                )
+            applied += 1
+            continue
+
+        if not db_lead:
+            continue
+
+        db_key = _normalize_phone_key(str(db_lead.get("phone") or "")) or str(db_lead["id"])
+        prev = baseline.get(db_key) or baseline.get(str(db_lead["id"])) or {}
+        updates: dict[str, Any] = {}
+
+        for sheet_col, (db_col, kind) in _EDITABLE_SHEET_TO_DB.items():
+            if sheet_col not in row:
+                continue
+            new_val = _clean_text(row.get(sheet_col))
+            if prev:
+                prev_val = _clean_text(prev.get(sheet_col))
+                if new_val == prev_val:
+                    continue
+            else:
+                # Without prior baseline (e.g. instant onEdit webhook), compare against DB value
+                cur_db_val = _clean_text(db_lead.get(db_col))
+                if sheet_col == "Summary / Notes":
+                    cur_db_val = _clean_text(db_lead.get("notes")) or _clean_text(db_lead.get("insight_summary"))
+                if new_val == cur_db_val:
+                    continue
+
+            if kind == "score":
+                if new_val not in _VALID_SCORES:
+                    continue
+                updates["score"] = new_val
+                updates["followup_plan"] = followup_plan_for(new_val)
+            elif kind == "stage":
+                if new_val not in _VALID_STAGES:
+                    continue
+                updates["stage"] = new_val
+            elif kind == "followup_status":
+                low_fu = new_val.lower()
+                if low_fu not in _VALID_FOLLOWUPS:
+                    continue
+                updates["followup_status"] = low_fu
+            else:
+                updates[db_col] = new_val or None
+                if db_col == "service_needed":
+                    updates["product_interest"] = new_val or None
+
+        if not updates:
+            continue
+
+        set_sql = ", ".join(f"{col} = %s" for col in updates.keys())
+        params = list(updates.values()) + [str(db_lead["id"])]
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"UPDATE leads SET {set_sql}, updated_at = NOW(), last_synced_at = NOW() WHERE id = %s",
+                tuple(params),
+            )
+            if updates.get("client_name"):
+                await cur.execute(
+                    "UPDATE contacts SET name = %s WHERE id = %s",
+                    (updates["client_name"], str(db_lead["contact_id"])),
+                )
+        applied += 1
+
+    return applied
+
+
+def _sa_client() -> Any:
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
 
+    sa_path = _service_account_path()
     creds = service_account.Credentials.from_service_account_file(
-        str(cred_path),
+        str(sa_path),
         scopes=["https://www.googleapis.com/auth/spreadsheets"],
     )
-    service = build("sheets", "v4", credentials=creds, cache_discovery=False)
-    tab = settings.google_sheet_tab
-    values = [SHEET_HEADERS] + [format_lead_row(lead) for lead in leads]
-    service.spreadsheets().values().update(
-        spreadsheetId=settings.google_sheet_id,
-        range=f"{tab}!A1",
-        valueInputOption="USER_ENTERED",
-        body={"values": values},
+    return build("sheets", "v4", credentials=creds, cache_discovery=False)
+
+
+def _sa_read_leads_sync(sheet_id: str, lead_tab: str) -> list[dict[str, str]]:
+    service = _sa_client()
+    meta = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    sheets_meta = meta.get("sheets", [])
+    actual_tab = lead_tab
+    tab_names = {s["properties"]["title"] for s in sheets_meta if s.get("properties")}
+    if lead_tab not in tab_names and sheets_meta:
+        actual_tab = sheets_meta[0]["properties"]["title"]
+    resp = service.spreadsheets().values().get(
+        spreadsheetId=sheet_id,
+        range=f"'{actual_tab}'!A1:S1000",
     ).execute()
+    values = resp.get("values", [])
+    if len(values) < 2:
+        return []
+    headers = [str(h).strip() for h in values[0]]
+    out: list[dict[str, str]] = []
+    for row in values[1:]:
+        if not any(str(c).strip() for c in row):
+            continue
+        out.append({headers[i]: (str(row[i]) if i < len(row) else "") for i in range(len(headers)) if headers[i]})
+    return out
+
+
+def _sa_write_all_sync(
+    sheet_id: str,
+    lead_tab: str,
+    messages_tab: str,
+    analytics_tab: str,
+    lead_matrix: list[list[str]],
+    msg_matrix: list[list[str]],
+    analytics_matrix: list[list[str]],
+    *,
+    extra_tabs: list[tuple[str, list[list[str]]]] | None = None,
+) -> None:
+    service = _sa_client()
+    meta = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    sheets_meta = meta.get("sheets", [])
+    by_title = {s["properties"]["title"]: s["properties"]["sheetId"] for s in sheets_meta if s.get("properties")}
+
+    tabs_to_sync: list[tuple[str, list[list[str]]]] = [
+        (lead_tab, lead_matrix),
+        (messages_tab, msg_matrix),
+        (analytics_tab, analytics_matrix),
+        *(extra_tabs or []),
+    ]
+
+    requests: list[dict[str, Any]] = []
+    if lead_tab not in by_title and sheets_meta:
+        first_props = sheets_meta[0]["properties"]
+        requests.append(
+            {
+                "updateSheetProperties": {
+                    "properties": {"sheetId": first_props["sheetId"], "title": lead_tab},
+                    "fields": "title",
+                }
+            }
+        )
+        by_title[lead_tab] = first_props["sheetId"]
+    for tab, _ in tabs_to_sync:
+        if tab not in by_title:
+            requests.append({"addSheet": {"properties": {"title": tab}}})
+
+    if requests:
+        service.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": requests}).execute()
+
+    for tab, _ in tabs_to_sync:
+        q = f"'{tab}'" if " " in tab else tab
+        service.spreadsheets().values().clear(spreadsheetId=sheet_id, range=f"{q}!A:Z", body={}).execute()
+
+    data_body = [{"range": f"'{tab}'!A1", "values": matrix} for tab, matrix in tabs_to_sync]
+    service.spreadsheets().values().batchUpdate(
+        spreadsheetId=sheet_id,
+        body={"valueInputOption": "USER_ENTERED", "data": data_body},
+    ).execute()
+
+
+async def _apps_script_read_leads(lead_tab: str) -> list[dict[str, str]]:
+    url = settings.google_apps_script_url.strip()
+    if not url:
+        return []
+    params = {"action": "read_leads", "tab": lead_tab}
+    if settings.google_apps_script_secret.strip():
+        params["secret"] = settings.google_apps_script_secret.strip()
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(str(data.get("error") or "Apps Script read failed"))
+    return [r for r in (data.get("rows") or []) if isinstance(r, dict)]
+
+
+async def _apps_script_push_all(
+    *,
+    lead_tab: str,
+    messages_tab: str,
+    analytics_tab: str,
+    lead_rows: list[list[str]],
+    msg_rows: list[list[str]],
+    analytics_rows: list[list[str]],
+    old_leads_tab: str | None = None,
+    old_lead_rows: list[list[str]] | None = None,
+    verification_tab: str | None = None,
+    verification_headers: list[str] | None = None,
+    verification_rows: list[list[str]] | None = None,
+) -> dict[str, Any]:
+    url = settings.google_apps_script_url.strip()
+    payload: dict[str, Any] = {
+        "action": "sync_all",
+        "secret": settings.google_apps_script_secret.strip(),
+        "leads_tab": lead_tab,
+        "messages_tab": messages_tab,
+        "analytics_tab": analytics_tab,
+        "lead_headers": list(SHEET_LEAD_HEADERS),
+        "lead_rows": lead_rows,
+        "message_headers": list(SHEET_MESSAGE_HEADERS),
+        "message_rows": msg_rows,
+        "analytics_headers": list(SHEET_ANALYTICS_HEADERS),
+        "analytics_rows": analytics_rows,
+    }
+    if old_lead_rows is not None and old_leads_tab:
+        payload["old_leads_tab"] = old_leads_tab
+        payload["old_lead_rows"] = old_lead_rows
+    if verification_rows is not None and verification_tab:
+        payload["verification_tab"] = verification_tab
+        payload["verification_headers"] = verification_headers or []
+        payload["verification_rows"] = verification_rows
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+        resp = await client.post(url, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(str(data.get("error") or "Apps Script sync failed"))
+    return data
+
+
+async def sync_google_sheet_bidirectional(
+    conn: Any,
+    *,
+    force_push: bool = False,
+    pull_edits: bool = True,
+) -> dict[str, Any]:
+    """Perform 2-way sync between SmartLead DB and Google Sheet (`WhatsAppLeads` + `WhatsAppMessages` + `AnalyticsSummary`)."""
+    async with _SHEET_SYNC_LOCK:
+        info = get_sheets_transport_info()
+        sheet_id = info["google_sheet_id"]
+        transport = info["transport"]
+        lead_tab = info["lead_tab"]
+        messages_tab = info["messages_tab"]
+        analytics_tab = info["analytics_tab"]
+        prev_state = await _get_setting_json(conn, "google_sheet_sync_state")
+        baseline_map = await _get_setting_json(conn, "google_sheet_last_snapshot")
+
+        edits_applied = 0
+        pull_error = ""
+
+        # Step 1: Pull manual edits from Google Sheet -> DB
+        if pull_edits and sheet_id and transport in ("service_account", "apps_script"):
+            try:
+                if transport == "service_account":
+                    remote_rows = await asyncio.to_thread(_sa_read_leads_sync, sheet_id, lead_tab)
+                else:
+                    remote_rows = await _apps_script_read_leads(lead_tab)
+                if remote_rows:
+                    edits_applied = await apply_sheet_edits_to_db(conn, remote_rows, baseline_map)
+            except Exception as exc:
+                pull_error = str(exc)[:400]
+                logger.warning("Google Sheet pull step skipped: %s", pull_error)
+
+        # Step 2: Query canonical DB state & hash for push deduplication
+        lead_dicts, msg_dicts = await fetch_db_leads_and_messages(conn)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        lead_rows = [[r.get(h, "") for h in SHEET_LEAD_HEADERS] for r in lead_dicts]
+        msg_rows = [[m.get(h, "") for h in SHEET_MESSAGE_HEADERS] for m in msg_dicts[:500]]
+        lead_matrix = [list(SHEET_LEAD_HEADERS)] + lead_rows
+        msg_matrix = [list(SHEET_MESSAGE_HEADERS)] + msg_rows
+        analytics_rows = build_analytics_matrix(lead_dicts, len(msg_dicts), synced_at_str=now_iso)
+        analytics_matrix = [list(SHEET_ANALYTICS_HEADERS)] + analytics_rows
+
+        extra_tabs: list[tuple[str, list[list[str]]]] = []
+        old_lead_rows_payload: list[list[str]] | None = None
+        verification_rows_payload: list[list[str]] | None = None
+        verification_headers_list: list[str] | None = None
+        old_tab = settings.google_sheet_old_tab or "OldSheetSnapshot"
+        ver_tab = settings.google_sheet_verification_tab or "VerificationHistory"
+        ver_state = await _get_setting_json(conn, "daily_sheet_verification")
+        if ver_state.get("old_snapshot") or ver_state.get("history"):
+            from app.services.sheet_verification import (
+                SHEET_VERIFICATION_HEADERS,
+                get_verification_rows_for_sheet,
+            )
+
+            old_lead_rows_payload, verification_rows_payload = get_verification_rows_for_sheet(ver_state)
+            verification_headers_list = list(SHEET_VERIFICATION_HEADERS)
+            extra_tabs = [
+                (old_tab, [list(SHEET_LEAD_HEADERS)] + old_lead_rows_payload),
+                (ver_tab, [verification_headers_list] + verification_rows_payload),
+            ]
+
+        # Hash excluding volatile Updated At if nothing changed
+        stable_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "leads": [r[:-1] for r in lead_rows],
+                    "msgs": [[c for c in m[:-1]] for m in msg_rows[:200]],
+                    "ver_at": str(ver_state.get("last_rollover_at") or ""),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        already_clean = (
+            not force_push
+            and edits_applied == 0
+            and prev_state.get("payload_hash") == stable_fingerprint
+            and prev_state.get("status") == "synced"
+        )
+
+        sync_status = "cached" if already_clean else "pending"
+        push_error = pull_error
+
+        if not sheet_id:
+            sync_status = "unconfigured"
+            push_error = "GOOGLE_SHEET_ID is not set."
+        elif transport == "needs_runtime_bridge":
+            sync_status = "needs_runtime_bridge"
+            push_error = (
+                "Google Sheet is accessible via signed-in gsheets CLI in Antigravity, "
+                "or configure Service Account JSON / Google Apps Script Web App URL for 24/7 background auto-sync."
+            )
+        elif not already_clean:
+            try:
+                if transport == "service_account":
+                    sa_kwargs: dict[str, Any] = {}
+                    if extra_tabs and "extra_tabs" in inspect.signature(_sa_write_all_sync).parameters:
+                        sa_kwargs["extra_tabs"] = extra_tabs
+                    await asyncio.to_thread(
+                        _sa_write_all_sync,
+                        sheet_id,
+                        lead_tab,
+                        messages_tab,
+                        analytics_tab,
+                        lead_matrix,
+                        msg_matrix,
+                        analytics_matrix,
+                        **sa_kwargs,
+                    )
+                elif transport == "apps_script":
+                    push_kwargs: dict[str, Any] = {
+                        "lead_tab": lead_tab,
+                        "messages_tab": messages_tab,
+                        "analytics_tab": analytics_tab,
+                        "lead_rows": lead_rows,
+                        "msg_rows": msg_rows,
+                        "analytics_rows": analytics_rows,
+                    }
+                    sig_params = inspect.signature(_apps_script_push_all).parameters
+                    accepts_extra = (
+                        any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                        or "old_leads_tab" in sig_params
+                    )
+                    if accepts_extra and old_lead_rows_payload is not None and verification_rows_payload is not None:
+                        push_kwargs.update(
+                            {
+                                "old_leads_tab": old_tab,
+                                "old_lead_rows": old_lead_rows_payload,
+                                "verification_tab": ver_tab,
+                                "verification_headers": verification_headers_list or [],
+                                "verification_rows": verification_rows_payload,
+                            }
+                        )
+                    await _apps_script_push_all(**push_kwargs)
+                sync_status = "synced"
+                push_error = pull_error
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE leads SET last_synced_at = NOW()")
+            except Exception as exc:
+                sync_status = "error"
+                push_error = str(exc)[:500]
+                logger.warning("Google Sheet push failed (%s): %s", transport, push_error)
+
+        new_baseline = {
+            (_normalize_phone_key(r.get("Phone Number", "")) or r.get("Lead ID", "")): {
+                col: r.get(col, "") for col in _EDITABLE_SHEET_TO_DB
+            }
+            for r in lead_dicts
+            if r.get("Phone Number") or r.get("Lead ID")
+        }
+        new_state = {
+            "status": sync_status,
+            "transport": transport,
+            "google_sheet_id": sheet_id,
+            "google_sheet_url": info["google_sheet_url"],
+            "lead_tab": lead_tab,
+            "messages_tab": messages_tab,
+            "analytics_tab": analytics_tab,
+            "rows_synced": len(lead_dicts),
+            "messages_synced": len(msg_rows),
+            "sheet_edits_applied": edits_applied,
+            "last_synced_at": now_iso if sync_status in ("synced", "cached") else prev_state.get("last_synced_at"),
+            "last_attempt_at": now_iso,
+            "payload_hash": stable_fingerprint if sync_status in ("synced", "cached") else prev_state.get("payload_hash"),
+            "last_error": push_error or None,
+        }
+        await _set_setting_json(conn, "google_sheet_last_snapshot", new_baseline)
+        await _set_setting_json(conn, "google_sheet_sync_state", new_state)
+        await conn.commit()
+
+        analysis = analyze_lead_dicts(lead_dicts, msg_dicts, sync_state=new_state)
+        return {**new_state, "analysis": analysis}
+
+
+def sync_leads_to_sheet_sync(leads: list[dict[str, Any]]) -> int:
+    """Synchronous legacy helper: writes formatted leads via configured Service Account."""
+    sheet_id = extract_google_sheet_id(settings.google_sheet_id)
+    if not sheet_id:
+        logger.info("GOOGLE_SHEET_ID not configured; skipping direct Sheets sync.")
+        return 0
+    sa_path = _service_account_path()
+    if not sa_path.exists():
+        logger.warning("Service account file not found at %s; skipping Sheets sync.", sa_path)
+        return 0
+
+    lead_dicts = [lead_dict_from_db_row(l) for l in leads]
+    lead_matrix = [list(SHEET_LEAD_HEADERS)] + [[d[h] for h in SHEET_LEAD_HEADERS] for d in lead_dicts]
+    analytics_matrix = [list(SHEET_ANALYTICS_HEADERS)] + build_analytics_matrix(lead_dicts, 0)
+    _sa_write_all_sync(
+        sheet_id,
+        settings.google_sheet_tab or "WhatsAppLeads",
+        settings.google_sheet_messages_tab or "WhatsAppMessages",
+        settings.google_sheet_analytics_tab or "AnalyticsSummary",
+        lead_matrix,
+        [list(SHEET_MESSAGE_HEADERS)],
+        analytics_matrix,
+    )
     return len(leads)
 
 

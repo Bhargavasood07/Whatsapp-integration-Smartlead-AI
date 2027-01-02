@@ -279,14 +279,19 @@ class WhapiClient:
 
 
 def get_whatsapp_client():
-    """Return WhapiClient when Whapi is configured/selected, otherwise YCloudClient."""
+    """Return configured WhatsApp client (`OpenWAClient`, `WhapiClient`, or `YCloudClient`)."""
+    from app.services.openwa import OpenWAClient
     from app.services.ycloud import YCloudClient
 
     pref = (settings.whatsapp_provider or "auto").strip().lower()
+    if pref == "openwa":
+        return OpenWAClient()
     if pref == "whapi":
         return WhapiClient()
     if pref == "ycloud":
         return YCloudClient()
+    if settings.openwa_api_key.strip():
+        return OpenWAClient()
     if settings.whapi_api_token.strip():
         return WhapiClient()
     return YCloudClient()

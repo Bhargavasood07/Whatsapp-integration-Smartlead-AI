@@ -11,7 +11,12 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.api.webhooks import _enqueue_event, _normalize_whapi_message
+from app.api.webhooks import (
+    _enqueue_event,
+    _normalize_openwa_delivery,
+    _normalize_whapi_message,
+    verify_openwa_signature,
+)
 from app.api.webhooks import valid as valid_ycloud_signature
 from app.auth import require_owner
 from app.config import settings
@@ -22,7 +27,13 @@ from app.services.runtime_mode import (
     get_runtime_mode,
     set_runtime_mode,
 )
-from app.services.sheets import sync_leads_to_sheet
+from app.services.openwa import (
+    OpenWAClient,
+    OpenWAError,
+    extract_phone_from_openwa,
+    normalize_openwa_chat_id,
+)
+from app.services.sheets import sync_google_sheet_bidirectional, sync_leads_to_sheet
 from app.services.takeover import is_within_customer_window
 from app.services.whapi import (
     WhapiClient,
@@ -98,6 +109,32 @@ class FetchWhapiHistoryRequest(BaseModel):
     analyze: bool = True
 
 
+class ConnectOpenWARequest(BaseModel):
+    openwa_api_key: str = Field("", max_length=300)
+    openwa_base_url: str = Field("http://localhost:2785", max_length=400)
+    openwa_session_id: str = Field("", max_length=120)
+    session_name: str = Field("smartlead", min_length=1, max_length=80)
+    webhook_route: Literal["n8n", "direct", "none"] = "n8n"
+    n8n_base_url: str = Field("http://host.docker.internal:5678", max_length=400)
+    backend_base_url: str = Field("http://host.docker.internal:8000", max_length=400)
+    openwa_webhook_secret: str = Field("", max_length=256)
+    wa_business_number: str = Field("", max_length=32)
+    gemini_api_key: str = Field("", max_length=300)
+    google_sheet_id: str = Field("", max_length=200)
+
+
+class OpenWAPairingRequest(BaseModel):
+    phone_number: str = Field(..., min_length=6, max_length=32)
+    session_id: str = Field("", max_length=120)
+
+
+class FetchOpenWAHistoryRequest(BaseModel):
+    chat_phone: str = Field("", max_length=32)
+    chat_limit: int = Field(10, ge=1, le=100)
+    messages_per_chat: int = Field(50, ge=1, le=100)
+    analyze: bool = True
+
+
 class ConfigureSingleUserRequest(BaseModel):
     single_user_lock_enabled: bool = False
     target_lead_phone: str = Field("", max_length=32)
@@ -118,7 +155,39 @@ class TestWebhookRoundtripRequest(BaseModel):
         "whatsapp.inbound_message.received",
         "whatsapp.smb.message.echoes",
     ] = "whatsapp.inbound_message.received"
-    provider: Literal["ycloud", "whapi"] = "ycloud"
+    provider: Literal["ycloud", "whapi", "openwa"] = "ycloud"
+
+
+def _is_placeholder_business_number(raw: str | None) -> bool:
+    val = str(raw or "").strip()
+    if not val or "x" in val.lower():
+        return True
+    digits = "".join(ch for ch in val if ch.isdigit())
+    return digits in {"", "910000000000", "0000000000", "0000000", "1234567890"} or (
+        len(digits) >= 7 and set(digits) == {"0"}
+    )
+
+
+async def _resolve_live_business_number() -> str:
+    """Return real WA business phone, auto-syncing from active OpenWA session if .env still has a placeholder."""
+    current = settings.wa_business_number.strip()
+    if not _is_placeholder_business_number(current):
+        return current
+
+    if settings.openwa_api_key.strip():
+        try:
+            client = OpenWAClient(max_retries=1)
+            sid = await client.resolve_session_id()
+            session = await client.get_session(sid)
+            raw_phone = str(session.get("phone") or "").strip()
+            detected = extract_phone_from_openwa(raw_phone) if raw_phone else ""
+            if detected and not _is_placeholder_business_number(detected):
+                persist_env_updates({"WA_BUSINESS_NUMBER": detected})
+                return detected
+        except (httpx.HTTPStatusError, httpx.RequestError, OpenWAError, ValueError):
+            pass
+
+    return ""
 
 
 def _pick_business_number(phone_items: list[dict[str, Any]], explicit_number: str) -> str:
@@ -234,18 +303,19 @@ async def automation_status() -> dict:
             ev_row = await cur.fetchone()
             total_events = int((ev_row or {}).get("cnt") or 0)
 
+    business_number = await _resolve_live_business_number()
     return {
         "mode": mode,
         "observe_only_mode": observe_only,
         "auto_send_enabled": auto_send,
         "auto_send_threshold": settings.auto_send_threshold,
         "local_demo_mode": settings.local_demo_mode,
-        "ycloud_configured": bool(settings.ycloud_api_key and settings.wa_business_number),
+        "ycloud_configured": bool(settings.ycloud_api_key and business_number),
         "ycloud_webhook_configured": bool(settings.ycloud_webhook_secret),
         "meta_verify_configured": bool(settings.whatsapp_verify_token),
         "meta_secret_configured": bool(settings.whatsapp_app_secret),
         "gemini_configured": bool(settings.gemini_api_key),
-        "wa_business_number": settings.wa_business_number,
+        "wa_business_number": business_number,
         "db_backend": pool.dialect,
         "total_events_received": total_events,
         "outbound_messages": outbound_messages,
@@ -468,22 +538,34 @@ async def get_agent_status() -> dict[str, Any]:
             )
             recent_events = await cur.fetchall()
 
+    business_number = await _resolve_live_business_number()
     return {
         "mode": mode,
         "observe_only_mode": observe_only,
         "auto_send_enabled": auto_send,
-        "ycloud_configured": bool(settings.ycloud_api_key and settings.wa_business_number),
+        "ycloud_configured": bool(settings.ycloud_api_key and business_number),
         "ycloud_api_key_set": bool(settings.ycloud_api_key),
         "ycloud_webhook_configured": bool(settings.ycloud_webhook_secret),
+        "openwa_configured": bool(settings.openwa_api_key),
+        "openwa_base_url": settings.openwa_base_url,
+        "openwa_session_id": settings.openwa_session_id,
+        "openwa_webhook_secret_configured": bool(settings.openwa_webhook_secret),
         "whapi_configured": bool(settings.whapi_api_token),
         "whapi_webhook_secret_configured": bool(settings.whapi_webhook_secret),
         "active_whatsapp_provider": settings.active_whatsapp_provider,
         "meta_verify_configured": bool(settings.whatsapp_verify_token),
         "meta_secret_configured": bool(settings.whatsapp_app_secret),
         "gemini_configured": bool(settings.gemini_api_key),
-        "google_sheet_configured": bool(settings.google_sheet_id),
+        "google_sheet_configured": bool(settings.google_sheet_id.strip()),
+        "google_sheet_id": settings.google_sheet_id.strip(),
+        "google_sheet_url": settings.google_sheet_url,
+        "google_sheet_tab": settings.google_sheet_tab,
+        "google_sheet_auto_sync_enabled": bool(settings.google_sheet_auto_sync_enabled),
+        "google_sheet_sync_interval_seconds": settings.effective_sheet_sync_interval,
+        "dashboard_refresh_seconds": settings.effective_dashboard_refresh_seconds,
+        "excel_sync_enabled": bool(settings.excel_sync_enabled),
         "n8n_base_url": settings.n8n_base_url,
-        "wa_business_number": settings.wa_business_number,
+        "wa_business_number": business_number,
         "single_user_lock_enabled": bool(settings.single_user_lock_enabled),
         "target_lead_phone": settings.target_lead_phone,
         "target_lead_name": settings.target_lead_name,
@@ -547,7 +629,7 @@ async def connect_ycloud_agent(payload: ConnectYCloudRequest) -> dict[str, Any]:
     )
 
     env_updates: dict[str, str] = {"YCLOUD_API_KEY": payload.ycloud_api_key.strip()}
-    if detected_number:
+    if detected_number and not _is_placeholder_business_number(detected_number):
         env_updates["WA_BUSINESS_NUMBER"] = detected_number
     if resolved_secret:
         env_updates["YCLOUD_WEBHOOK_SECRET"] = resolved_secret
@@ -654,7 +736,7 @@ async def connect_whapi_agent(payload: ConnectWhapiRequest) -> dict[str, Any]:
         "WHAPI_API_TOKEN": token,
         "WHATSAPP_PROVIDER": "whapi",
     }
-    if detected_number:
+    if detected_number and not _is_placeholder_business_number(detected_number):
         env_updates["WA_BUSINESS_NUMBER"] = detected_number
     if payload.whapi_webhook_secret.strip():
         env_updates["WHAPI_WEBHOOK_SECRET"] = payload.whapi_webhook_secret.strip()
@@ -716,6 +798,51 @@ async def test_webhook_roundtrip(
         event_id = str(normalized["id"])
         raw_payload = json.dumps(normalized)
         used_ephemeral = False
+    elif req.provider == "openwa":
+        digits = "".join(ch for ch in req.phone if ch.isdigit()) or "919999000111"
+        biz_digits = "".join(
+            ch for ch in (settings.wa_business_number or "910000000000") if ch.isdigit()
+        ) or "910000000000"
+        is_echo = req.event_type == "whatsapp.smb.message.echoes"
+        openwa_delivery: dict[str, Any] = {
+            "event": "message.sent" if is_echo else "message.received",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sessionId": settings.openwa_session_id or "selftest-session",
+            "deliveryId": event_id,
+            "data": {
+                "id": wamid,
+                "chatId": f"{digits}@c.us",
+                "from": f"{biz_digits}@c.us" if is_echo else f"{digits}@c.us",
+                "to": f"{digits}@c.us" if is_echo else "",
+                "body": req.text.strip(),
+                "type": "text",
+                "timestamp": int(time.time()),
+                "fromMe": is_echo,
+                "isGroup": False,
+                "isStatusBroadcast": False,
+                "contact": {"name": req.name.strip()},
+            },
+        }
+        raw_delivery_bytes = json.dumps(openwa_delivery).encode("utf-8")
+        used_ephemeral = not bool(settings.openwa_webhook_secret)
+        openwa_secret = settings.openwa_webhook_secret or "ephemeral_openwa_selftest_secret"
+        sig_hex = hmac.new(
+            openwa_secret.encode("utf-8"),
+            raw_delivery_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        sig_verified = verify_openwa_signature(
+            raw_delivery_bytes,
+            f"sha256={sig_hex}",
+            openwa_secret,
+        )
+        if not sig_verified:
+            raise HTTPException(status_code=500, detail="OpenWA signature self-check failed.")
+        normalized = _normalize_openwa_delivery(openwa_delivery)
+        if not normalized:
+            raise HTTPException(status_code=400, detail="Invalid OpenWA test phone payload.")
+        event_id = str(normalized["id"])
+        raw_payload = json.dumps(normalized)
     else:
         if req.event_type == "whatsapp.smb.message.echoes":
             raw_event: dict[str, Any] = {
@@ -829,32 +956,25 @@ async def configure_single_user_pipeline(payload: ConfigureSingleUserRequest) ->
 
 @router.post("/sync-sheets")
 async def sync_leads_to_google_sheets() -> dict[str, Any]:
-    """Sync SmartLead database leads directly to the configured Google Sheet tab."""
+    """Sync SmartLead database leads <-> configured Google Sheet bidirectionally."""
     if not settings.google_sheet_id.strip():
         raise HTTPException(
             status_code=400,
             detail="GOOGLE_SHEET_ID is not configured in .env yet.",
         )
     async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT l.id, c.phone, c.name, l.score, l.stage, l.product_interest,
-                       l.quantity, l.target_date, c.opted_out, l.next_followup_at,
-                       l.notes, l.updated_at
-                FROM leads l
-                JOIN contacts c ON c.id = l.contact_id
-                ORDER BY l.updated_at DESC
-                LIMIT 500
-                """
-            )
-            rows = await cur.fetchall()
-    synced_count = await sync_leads_to_sheet(rows)
+        res = await sync_google_sheet_bidirectional(conn, force_push=True, pull_edits=True)
     return {
-        "status": "synced" if synced_count or not rows else "skipped",
-        "rows_synced": synced_count,
-        "total_leads": len(rows),
-        "sheet_tab": settings.google_sheet_tab,
+        "status": res.get("status", "synced"),
+        "transport": res.get("transport"),
+        "rows_synced": res.get("rows_synced", 0),
+        "messages_synced": res.get("messages_synced", 0),
+        "sheet_edits_applied": res.get("sheet_edits_applied", 0),
+        "total_leads": res.get("rows_synced", 0),
+        "sheet_tab": res.get("lead_tab") or settings.google_sheet_tab,
+        "google_sheet_url": res.get("google_sheet_url"),
+        "last_synced_at": res.get("last_synced_at"),
+        "last_error": res.get("last_error"),
     }
 
 
@@ -963,3 +1083,320 @@ async def fetch_whapi_history_to_db(payload: FetchWhapiHistoryRequest | None = N
         "messages_inserted": messages_inserted,
         "contacts_updated": len(touched_cids),
     }
+
+
+def _extract_openwa_history_body(msg: dict[str, Any]) -> tuple[str, str]:
+    raw_type = str(msg.get("type") or "text").lower()
+    norm_type = "audio" if raw_type in ("voice", "ptt") else raw_type
+    body = str(msg.get("body") or "").strip()
+    if norm_type == "text":
+        if not body and msg.get("text") is not None:
+            return _extract_body(msg)
+        return body, "text"
+    if norm_type == "image":
+        return (f"[Image] {body}" if body else "[Image]").strip(), "image"
+    if norm_type == "document":
+        return (f"[Document] {body}" if body else "[Document]").strip(), "document"
+    if norm_type == "audio":
+        return "[Voice/Audio note]", "audio"
+    if norm_type == "video":
+        return (f"[Video] {body}" if body else "[Video]").strip(), "video"
+    return (body or f"[{raw_type}]"), norm_type
+
+
+@router.post("/connect-openwa")
+async def connect_openwa_agent(payload: ConnectOpenWARequest | None = None) -> dict[str, Any]:
+    """Connect/start OpenWA session, register n8n or direct webhook, and persist env settings."""
+    req = payload or ConnectOpenWARequest()
+    api_key = (req.openwa_api_key or settings.openwa_api_key).strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="OPENWA_API_KEY is required (found in OpenWA container startup logs or /app/data/.api-key).",
+        )
+    base_url = (req.openwa_base_url or settings.openwa_base_url or "http://localhost:2785").strip().rstrip("/")
+    requested_sid = (req.openwa_session_id or settings.openwa_session_id).strip()
+    client = OpenWAClient(api_key=api_key, base_url=base_url, session_id=requested_sid)
+
+    try:
+        health = await client.get_health()
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=400, detail=f"OpenWA rejected health check: {exc}") from exc
+    except OpenWAError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    session: dict[str, Any] = {}
+    if requested_sid:
+        try:
+            session = await client.get_session(requested_sid)
+        except (httpx.HTTPStatusError, OpenWAError):
+            session = {}
+
+    if not session:
+        try:
+            sessions = await client.list_sessions()
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=400, detail=f"OpenWA rejected /sessions list: {exc}") from exc
+        except OpenWAError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        for item in sessions:
+            if str(item.get("name") or "").strip() == req.session_name.strip():
+                session = item
+                break
+        if not session and sessions:
+            session = sessions[0]
+        if not session:
+            try:
+                session = await client.create_session(name=req.session_name.strip())
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(status_code=400, detail=f"OpenWA create session failed: {exc}") from exc
+            except OpenWAError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    session_id = str(session.get("id") or requested_sid).strip()
+    if not session_id:
+        raise HTTPException(status_code=502, detail="Could not resolve OpenWA session ID.")
+
+    status = str(session.get("status") or "")
+    if status in {"created", "disconnected", "failed", "action_required", ""}:
+        try:
+            started = await client.start_session(session_id)
+            if started:
+                session = started
+            else:
+                session = await client.get_session(session_id)
+            status = str(session.get("status") or status)
+        except httpx.HTTPStatusError as exc:
+            logger.warning("OpenWA start_session HTTP error: %s", exc)
+        except OpenWAError as exc:
+            logger.warning("OpenWA start_session error: %s", exc)
+
+    qr_code = ""
+    if status == "qr_ready":
+        try:
+            qr_res = await client.get_qr(session_id)
+            qr_code = str(qr_res.get("qrCode") or "")
+        except (httpx.HTTPStatusError, OpenWAError):
+            qr_code = ""
+
+    raw_phone = str(session.get("phone") or "").strip()
+    if not raw_phone and not _is_placeholder_business_number(req.wa_business_number):
+        raw_phone = req.wa_business_number.strip()
+    detected_number = extract_phone_from_openwa(raw_phone) if raw_phone else ""
+
+    webhook_secret = (req.openwa_webhook_secret or settings.openwa_webhook_secret).strip()
+    webhook_url = ""
+    webhook_result: dict[str, Any] = {}
+    if req.webhook_route != "none":
+        if req.webhook_route == "n8n":
+            webhook_url = f"{req.n8n_base_url.strip().rstrip('/')}/webhook/openwa-lead-qualifier"
+        else:
+            webhook_url = f"{req.backend_base_url.strip().rstrip('/')}/webhooks/openwa"
+        try:
+            webhook_result = await client.register_webhook_endpoint(
+                session_id,
+                webhook_url,
+                secret=webhook_secret if len(webhook_secret) >= 16 else None,
+            )
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=400, detail=f"OpenWA webhook registration failed: {exc}") from exc
+        except OpenWAError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    env_updates: dict[str, str] = {
+        "OPENWA_API_KEY": api_key,
+        "OPENWA_BASE_URL": base_url,
+        "OPENWA_SESSION_ID": session_id,
+        "WHATSAPP_PROVIDER": "openwa",
+    }
+    if webhook_secret:
+        env_updates["OPENWA_WEBHOOK_SECRET"] = webhook_secret
+    if detected_number and not _is_placeholder_business_number(detected_number):
+        env_updates["WA_BUSINESS_NUMBER"] = detected_number
+    if req.gemini_api_key.strip():
+        env_updates["GEMINI_API_KEY"] = req.gemini_api_key.strip()
+    if req.google_sheet_id.strip():
+        env_updates["GOOGLE_SHEET_ID"] = req.google_sheet_id.strip()
+
+    written_files = persist_env_updates(env_updates)
+    next_step = (
+        "OpenWA session is connected & ready!"
+        if status == "ready"
+        else "Scan the OpenWA QR code (or request an 8-character pairing code) with WhatsApp -> Linked Devices to start live traffic."
+    )
+    return {
+        "status": "connected",
+        "provider": "openwa",
+        "health": health,
+        "session_id": session_id,
+        "session_name": session.get("name"),
+        "session_status": status,
+        "qr_code": qr_code,
+        "wa_business_number": detected_number,
+        "push_name": session.get("pushName"),
+        "webhook_url": webhook_url,
+        "webhook_route": req.webhook_route,
+        "already_existed": bool(webhook_result.get("already_existed", False)),
+        "updated_files": written_files,
+        "next_step": next_step,
+    }
+
+
+@router.get("/openwa-session")
+async def get_openwa_session_status() -> dict[str, Any]:
+    """Return live OpenWA session state, QR data URL (if qr_ready), and registered webhooks."""
+    if not settings.openwa_api_key.strip():
+        return {
+            "configured": False,
+            "status": "not_configured",
+            "base_url": settings.openwa_base_url,
+            "session_id": settings.openwa_session_id,
+        }
+
+    client = OpenWAClient()
+    try:
+        sid = await client.resolve_session_id()
+        session = await client.get_session(sid)
+    except httpx.HTTPStatusError as exc:
+        return {
+            "configured": True,
+            "status": "error",
+            "base_url": settings.openwa_base_url,
+            "session_id": settings.openwa_session_id,
+            "error": str(exc),
+        }
+    except OpenWAError as exc:
+        return {
+            "configured": True,
+            "status": "unreachable",
+            "base_url": settings.openwa_base_url,
+            "session_id": settings.openwa_session_id,
+            "error": str(exc),
+        }
+
+    sess_status = str(session.get("status") or "")
+    qr_code = ""
+    if sess_status == "qr_ready":
+        try:
+            qr_res = await client.get_qr(sid)
+            qr_code = str(qr_res.get("qrCode") or "")
+        except (httpx.HTTPStatusError, OpenWAError):
+            qr_code = ""
+
+    webhooks: list[dict[str, Any]] = []
+    try:
+        webhooks = await client.list_webhooks(sid)
+    except (httpx.HTTPStatusError, OpenWAError):
+        webhooks = []
+
+    raw_phone = str(session.get("phone") or "").strip()
+    phone = extract_phone_from_openwa(raw_phone) if raw_phone else ""
+    if (
+        phone
+        and sess_status == "ready"
+        and not _is_placeholder_business_number(phone)
+        and _is_placeholder_business_number(settings.wa_business_number)
+    ):
+        persist_env_updates({"WA_BUSINESS_NUMBER": phone})
+
+    return {
+        "configured": True,
+        "base_url": settings.openwa_base_url,
+        "session_id": sid,
+        "name": session.get("name"),
+        "status": sess_status,
+        "phone": phone,
+        "push_name": session.get("pushName"),
+        "engine_loaded": bool(session.get("engineLoaded", False)),
+        "last_error": session.get("lastError"),
+        "qr_code": qr_code,
+        "webhooks": webhooks,
+    }
+
+
+@router.post("/openwa-pairing-code")
+async def request_openwa_pairing_code(payload: OpenWAPairingRequest) -> dict[str, Any]:
+    """Request an 8-character WhatsApp Linked Devices pairing code for phone number login."""
+    if not settings.openwa_api_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="OPENWA_API_KEY is not configured yet. Connect OpenWA first.",
+        )
+    client = OpenWAClient()
+    try:
+        sid = payload.session_id.strip() or await client.resolve_session_id()
+        session = await client.get_session(sid)
+        if str(session.get("status") or "") in {"created", "disconnected", "failed", ""}:
+            await client.start_session(sid)
+        res = await client.request_pairing_code(sid, payload.phone_number)
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=400, detail=f"OpenWA pairing code failed: {exc}") from exc
+    except OpenWAError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "status": "ok",
+        "session_id": sid,
+        "code": res.get("code"),
+        "raw": res,
+    }
+
+
+@router.post("/fetch-openwa-history")
+async def fetch_openwa_history_to_db(payload: FetchOpenWAHistoryRequest | None = None) -> dict[str, Any]:
+    """Fetch existing 1-on-1 WhatsApp chats/messages from OpenWA and store them in the DB."""
+    from app.services.openwa_sync import sync_openwa_recent_messages
+
+    req = payload or FetchOpenWAHistoryRequest()
+    if not settings.openwa_api_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="OPENWA_API_KEY is not configured yet. Connect OpenWA first.",
+        )
+
+    client = OpenWAClient()
+    try:
+        async with pool.connection() as conn:
+            res = await sync_openwa_recent_messages(
+                conn,
+                chat_limit=req.chat_limit,
+                messages_per_chat=req.messages_per_chat,
+                chat_phone=req.chat_phone,
+                analyze=req.analyze,
+                redrive_failures=False,
+                live_recent_cutoff_hours=None,
+                client=client,
+            )
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=400, detail=f"OpenWA rejected fetch: {exc}") from exc
+    except OpenWAError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=str(res.get("reason") or "OpenWA session error"))
+    return res
+
+
+@router.post("/sync-openwa-inbox")
+async def sync_openwa_inbox_now() -> dict[str, Any]:
+    """Trigger immediate catch-up sync & contact repair for recent OpenWA chats."""
+    from app.services.openwa_sync import sync_openwa_recent_messages
+
+    if not settings.openwa_api_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="OPENWA_API_KEY is not configured yet. Connect OpenWA first.",
+        )
+    client = OpenWAClient()
+    async with pool.connection() as conn:
+        return await sync_openwa_recent_messages(
+            conn,
+            chat_limit=25,
+            messages_per_chat=25,
+            analyze=True,
+            max_age_days=14,
+            redrive_failures=True,
+            live_recent_cutoff_hours=24,
+            client=client,
+        )
