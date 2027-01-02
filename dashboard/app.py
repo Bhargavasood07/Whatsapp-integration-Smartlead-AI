@@ -26,8 +26,8 @@ if not st.session_state.get("token"):
             unsafe_allow_html=True,
         )
         with st.form("login_form"):
-            email = st.text_input("Owner Email", placeholder="owner@omission.in")
-            password = st.text_input("Password", type="password", placeholder="omission2026")
+            email = st.text_input("Owner Email", placeholder="enter your email")
+            password = st.text_input("Password", type="password", placeholder="enter your password")
             if st.form_submit_button("Sign In to SmartLead", type="primary", width="stretch"):
                 try:
                     data = api_client.login(email, password)
