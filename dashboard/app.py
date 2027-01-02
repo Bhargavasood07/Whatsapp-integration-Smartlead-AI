@@ -31,7 +31,7 @@ if not st.session_state.get("token"):
             if st.form_submit_button("Sign In to SmartLead", type="primary", width="stretch"):
                 try:
                     data = api_client.login(email, password)
-                    st.session_state["token"] = data["abcdef"]
+                    st.session_state["token"] = data["access_token"]
                     st.session_state["owner_email"] = email
                     st.rerun()
                 except Exception:
