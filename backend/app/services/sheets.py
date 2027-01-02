@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import time
@@ -132,21 +133,38 @@ def _service_account_path() -> Path:
     return backend_dir.parent / raw
 
 
+def _service_account_info() -> dict[str, Any] | None:
+    """Return parsed Google Service Account dict from env/setting JSON or file if configured."""
+    raw_json = (settings.google_service_account_json or os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")).strip()
+    if raw_json:
+        try:
+            data = json.loads(raw_json)
+            if isinstance(data, dict) and data.get("client_email"):
+                return data
+        except Exception:
+            pass
+    sa_path = _service_account_path()
+    if sa_path.exists():
+        try:
+            data = json.loads(sa_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            return None
+    return None
+
+
 def get_sheets_transport_info() -> dict[str, Any]:
     """Describe active runtime transport for autonomous Google Sheet sync."""
     sheet_id = extract_google_sheet_id(settings.google_sheet_id)
     sa_path = _service_account_path()
-    sa_email = ""
-    if sa_path.exists():
-        try:
-            data = json.loads(sa_path.read_text(encoding="utf-8"))
-            sa_email = str(data.get("client_email") or "")
-        except Exception:
-            sa_email = ""
+    sa_info = _service_account_info()
+    sa_configured = bool(sa_info) or sa_path.exists()
+    sa_email = str((sa_info or {}).get("client_email") or "")
 
     if not sheet_id:
         transport = "unconfigured"
-    elif sa_path.exists():
+    elif sa_configured:
         transport = "service_account"
     elif settings.google_apps_script_url.strip():
         transport = "apps_script"
@@ -162,7 +180,7 @@ def get_sheets_transport_info() -> dict[str, Any]:
         "old_tab": settings.google_sheet_old_tab or "OldSheetSnapshot",
         "verification_tab": settings.google_sheet_verification_tab or "VerificationHistory",
         "transport": transport,
-        "service_account_configured": sa_path.exists(),
+        "service_account_configured": sa_configured,
         "service_account_path": str(sa_path),
         "service_account_email": sa_email,
         "apps_script_configured": bool(settings.google_apps_script_url.strip()),
@@ -755,11 +773,13 @@ def _sa_client() -> Any:
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
 
-    sa_path = _service_account_path()
-    creds = service_account.Credentials.from_service_account_file(
-        str(sa_path),
-        scopes=["https://www.googleapis.com/auth/spreadsheets"],
-    )
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    sa_info = _service_account_info()
+    if sa_info and sa_info.get("private_key"):
+        creds = service_account.Credentials.from_service_account_info(sa_info, scopes=scopes)
+    else:
+        sa_path = _service_account_path()
+        creds = service_account.Credentials.from_service_account_file(str(sa_path), scopes=scopes)
     return build("sheets", "v4", credentials=creds, cache_discovery=False)
 
 
@@ -773,7 +793,7 @@ def _sa_read_leads_sync(sheet_id: str, lead_tab: str) -> list[dict[str, str]]:
         actual_tab = sheets_meta[0]["properties"]["title"]
     resp = service.spreadsheets().values().get(
         spreadsheetId=sheet_id,
-        range=f"'{actual_tab}'!A1:S1000",
+        range=f"'{actual_tab}'!A1:T1000",
     ).execute()
     values = resp.get("values", [])
     if len(values) < 2:
@@ -916,6 +936,133 @@ async def _apps_script_push_all(
     return data
 
 
+_SEED_PHONES = frozenset(
+    {
+        "+919800000101",
+        "+919800000102",
+        "+919800000103",
+        "+919800000104",
+        "+919800000105",
+        "+919800000106",
+    }
+)
+
+
+async def _is_seed_only_db(conn: Any) -> bool:
+    """True only when DB has untouched local preview data and zero live messages."""
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM messages
+                WHERE wamid IS NOT NULL
+                  AND wamid NOT LIKE 'local_%'
+                  AND wamid NOT LIKE 'demo_%'
+                """
+            )
+            row = await cur.fetchone()
+            return int((row or {}).get("cnt") or 0) == 0
+    except Exception:
+        return False
+
+
+async def _hydrate_db_from_sheet_rows(conn: Any, remote_rows: list[dict[str, Any]]) -> int:
+    """Populate fresh Cloud/ephemeral DB from existing live Google Sheet rows instead of overwriting them."""
+    if not remote_rows or not await _is_seed_only_db(conn):
+        return 0
+    non_seed = [
+        r for r in remote_rows
+        if (_normalize_phone_key(_clean_text(r.get("Phone Number"))) or "") not in ("", *_SEED_PHONES)
+    ]
+    if not non_seed:
+        return 0
+
+    from app.workers.history_import import _upsert_contact
+
+    imported = 0
+    for row in remote_rows:
+        phone = _normalize_phone_key(_clean_text(row.get("Phone Number")))
+        if not phone:
+            continue
+        sender = _clean_text(row.get("Sender Name")) or _clean_text(row.get("Client Name")) or phone
+        client_name = _clean_text(row.get("Client Name")) or sender
+        score = _clean_text(row.get("Lead Score"))
+        if score not in ("Hot", "Warm", "Cold"):
+            score = "Cold"
+        stage = _clean_text(row.get("Stage"))
+        if stage not in ("Interested", "Negotiating", "Converted", "Lost"):
+            stage = "Interested"
+        fu_status = _clean_text(row.get("Follow-up Status")).lower()
+        if fu_status not in ("pending", "scheduled", "completed", "overdue"):
+            fu_status = "pending"
+        service = _clean_text(row.get("Service Needed"))
+        qty = _clean_text(row.get("Order Quantity"))
+        rate = _clean_text(row.get("Rate"))
+        quality = _clean_text(row.get("Quality"))
+        due = _clean_text(row.get("Time Due"))
+        size = _clean_text(row.get("Size of Order"))
+        delivery = _clean_text(row.get("Delivery Through"))
+        notes = _clean_text(row.get("Summary / Notes"))
+        last_msg = _clean_text(row.get("Last Message"))
+
+        order_list_txt = _clean_text(row.get("Order List"))
+        order_num_match = re.search(r"Order\s*#\s*(\d+)", order_list_txt, flags=re.IGNORECASE)
+        explicit_order_num = int(order_num_match.group(1)) if order_num_match else None
+
+        contact_id = await _upsert_contact(conn, phone, sender or client_name)
+        res = await upsert_contact_order_lead(
+            conn,
+            contact_id=contact_id,
+            source="google_sheet",
+            score=score,
+            stage=stage,
+            followup_plan=followup_plan_for(score),
+            product_interest=service,
+            service_needed=service,
+            client_name=client_name,
+            sender_name=sender,
+            quantity=qty,
+            order_size=size,
+            rate=rate,
+            quality=quality,
+            target_date=due,
+            delivery_through=delivery,
+            notes=notes or None,
+            message_text=last_msg,
+            explicit_order_number=explicit_order_num,
+            mark_synced=True,
+        )
+        if res.get("lead_id"):
+            if fu_status and fu_status != "pending":
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "UPDATE leads SET followup_status = %s WHERE id = %s",
+                        (fu_status, str(res["lead_id"])),
+                    )
+            if last_msg:
+                msg_sig = f"{phone}|{explicit_order_num or 1}|{last_msg}".encode("utf-8")
+                msg_wamid = f"sheet_hydrate_{hashlib.sha1(msg_sig).hexdigest()[:16]}"
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO messages (wamid, contact_id, direction, source, raw_type, body, delivery_status)
+                        VALUES (%s, %s, 'inbound', 'live', 'text', %s, 'received')
+                        ON CONFLICT (wamid) DO NOTHING
+                        """,
+                        (msg_wamid, contact_id, last_msg),
+                    )
+            imported += 1
+
+    if imported:
+        remote_phones = {_normalize_phone_key(_clean_text(r.get("Phone Number"))) for r in remote_rows}
+        stale_seed_phones = sorted(_SEED_PHONES - remote_phones)
+        if stale_seed_phones:
+            async with conn.cursor() as cur:
+                for sp in stale_seed_phones:
+                    await cur.execute("DELETE FROM contacts WHERE phone = %s", (sp,))
+    return imported
+
+
 async def sync_google_sheet_bidirectional(
     conn: Any,
     *,
@@ -936,15 +1083,20 @@ async def sync_google_sheet_bidirectional(
         edits_applied = 0
         pull_error = ""
 
-        # Step 1: Pull manual edits from Google Sheet -> DB
-        if pull_edits and sheet_id and transport in ("service_account", "apps_script"):
+        # Step 1: Pull manual edits from Google Sheet -> DB (hydrating fresh Cloud DB first if needed)
+        if (pull_edits or await _is_seed_only_db(conn)) and sheet_id and transport in ("service_account", "apps_script"):
             try:
                 if transport == "service_account":
                     remote_rows = await asyncio.to_thread(_sa_read_leads_sync, sheet_id, lead_tab)
                 else:
                     remote_rows = await _apps_script_read_leads(lead_tab)
                 if remote_rows:
-                    edits_applied = await apply_sheet_edits_to_db(conn, remote_rows, baseline_map)
+                    hydrated = await _hydrate_db_from_sheet_rows(conn, remote_rows)
+                    edits_applied = hydrated + (
+                        await apply_sheet_edits_to_db(conn, remote_rows, baseline_map)
+                        if pull_edits and not hydrated
+                        else 0
+                    )
             except Exception as exc:
                 pull_error = str(exc)[:400]
                 logger.warning("Google Sheet pull step skipped: %s", pull_error)

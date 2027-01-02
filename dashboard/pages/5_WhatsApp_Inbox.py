@@ -116,12 +116,14 @@ with tab_msgs:
         try:
             sync_res = api_client.post("/automation/sync-openwa-inbox", {})
             st.session_state["inbox_flash"] = (
-                f"OpenWA sync complete: {sync_res.get('messages_inserted', 0)} new messages caught up, "
+                f"OpenWA sync ({sync_res.get('status', 'ok')}): "
+                f"{sync_res.get('messages_inserted', 0)} new messages caught up, "
                 f"{sync_res.get('contacts_repaired', 0)} contacts resolved."
             )
-        except Exception:
-            pass
-        st.rerun()
+        except Exception as exc:
+            st.warning(f"OpenWA catch-up skipped: {_err_txt(exc)}")
+        else:
+            st.rerun()
     if act2.button("📊 Sync Two-Way with Google Sheet", type="primary", width="stretch"):
         try:
             res = api_client.post("/integrations/sheets/sync-now", {})

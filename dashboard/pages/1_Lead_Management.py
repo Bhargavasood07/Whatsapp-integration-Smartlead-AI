@@ -40,6 +40,12 @@ c_ctrl5.link_button("📊 Open Google Sheet", sheet_url, width="stretch")
 search = st.text_input("Search leads", placeholder="Client, sender, phone, quality, delivery, service...")
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_leads_csv_bytes(cache_tag: str) -> bytes:
+    _ = cache_tag
+    return api_client.get_bytes("/integrations/sheets/export-csv")
+
+
 def _render_live_sheets_and_leads() -> list[dict]:
     sheet_data: dict = {}
     try:
@@ -61,7 +67,9 @@ def _render_live_sheets_and_leads() -> list[dict]:
     )
     with bar2:
         try:
-            csv_bytes = api_client.get_bytes("/integrations/sheets/export-csv")
+            csv_conn = api_client.backend_connection_info()
+            csv_tag = f"{csv_conn.get('url', '')}:{sheet_data.get('total_leads', 0)}:{sheet_data.get('total_messages', 0)}:{last_synced}"
+            csv_bytes = _cached_leads_csv_bytes(csv_tag)
             st.download_button(
                 "⬇️ Download Leads CSV",
                 data=csv_bytes,

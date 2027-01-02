@@ -373,3 +373,94 @@ def test_cloud_default_owner_credentials_and_password_override(monkeypatch):
     monkeypatch.setattr(settings, "owner_password", "CustomOverride#99")
     assert verify_password("CustomOverride#99") is True
     assert verify_password("omission2026") is False
+
+
+def test_cloud_service_account_json_cors_and_safe_sheet_hydration(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.db import pool
+    import app.services.sheets as sheets_mod
+
+    cloud_defaults = Settings(_env_file=None)
+    assert "https://whatsapp-integration-smartlead-ai-ec94tukzrjmxvtwrqexbtj.streamlit.app" in cloud_defaults.cors_origin_list
+
+    sa_payload = json.dumps(
+        {
+            "type": "service_account",
+            "client_email": "smartlead-sync@demo-project.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+        }
+    )
+    monkeypatch.setattr(settings, "google_sheet_id", "1X5VmNqhYG5nLYN5sh8kscA0s3gDMBWCrby4UCrdtt98")
+    monkeypatch.setattr(settings, "google_service_account_json", sa_payload)
+    info = sheets_mod.get_sheets_transport_info()
+    assert info["transport"] == "service_account"
+    assert info["service_account_configured"] is True
+    assert info["service_account_email"] == "smartlead-sync@demo-project.iam.gserviceaccount.com"
+
+    # Also test safe hydration of untouched Cloud seed DB from live Google Sheet
+    db_file = tmp_path / "cloud_hydrate.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_file}")
+    monkeypatch.setattr(settings, "local_demo_mode", True)
+    monkeypatch.setattr(settings, "google_service_account_json", "")
+    monkeypatch.setattr(settings, "google_apps_script_url", "https://script.google.com/macros/s/cloud-hydrate/exec")
+    monkeypatch.setattr(settings, "google_apps_script_secret", "cloud_sec")
+    monkeypatch.setattr(settings, "sheets_snapshot_dir", str(tmp_path / "snaps"))
+    monkeypatch.setattr(pool, "dialect", "postgres")
+
+    remote_state = {
+        "rows": [
+            {
+                "Lead ID": "remote-lead-1",
+                "Lead Score": "Hot",
+                "Client Name": "Meera Fabrics",
+                "Sender Name": "Meera",
+                "Phone Number": "+919811122233",
+                "Order Quantity": "80 pcs",
+                "Rate": "₹420/pc",
+                "Quality": "Cotton 220 GSM",
+                "Time Due": "Friday",
+                "Size of Order": "Large (80 units)",
+                "Service Needed": "Custom T-Shirt & Apparel Printing",
+                "Delivery Through": "BlueDart Courier",
+                "Stage": "Negotiating",
+                "Follow-up Status": "scheduled",
+                "Summary / Notes": "Confirmed mockup",
+                "Last Message": "Order #2: need 80 cotton printed shirts by Friday via BlueDart",
+                "Order List": "Order #2 (2 orders)",
+            }
+        ],
+        "pushed": [],
+    }
+
+    async def fake_read(lead_tab: str):
+        return remote_state["rows"]
+
+    async def fake_push(**kwargs):
+        remote_state["pushed"] = kwargs["lead_rows"]
+        return {"status": "ok", "leads_written": len(kwargs["lead_rows"])}
+
+    monkeypatch.setattr(sheets_mod, "_apps_script_read_leads", fake_read)
+    monkeypatch.setattr(sheets_mod, "_apps_script_push_all", fake_push)
+
+    token, _ = create_access_token(settings.owner_email)
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as client:
+        cors_resp = client.get(
+            "/health",
+            headers={"Origin": "https://whatsapp-integration-smartlead-ai-ec94tukzrjmxvtwrqexbtj.streamlit.app"},
+        )
+        assert cors_resp.status_code == 200
+        assert (
+            cors_resp.headers.get("access-control-allow-origin")
+            == "https://whatsapp-integration-smartlead-ai-ec94tukzrjmxvtwrqexbtj.streamlit.app"
+        )
+
+        sync_resp = client.post("/integrations/sheets/sync-now", headers=headers)
+        assert sync_resp.status_code == 200
+        assert sync_resp.json()["sheet_edits_applied"] >= 1
+
+        leads = client.get("/leads", headers=headers).json()["items"]
+        phones = {l["phone"] for l in leads}
+        assert "+919811122233" in phones
+        assert "+919800000101" not in phones
+        assert len(remote_state["pushed"]) == 1

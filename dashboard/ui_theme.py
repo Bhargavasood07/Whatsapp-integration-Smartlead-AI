@@ -435,11 +435,15 @@ def clean_html(raw: str) -> str:
 
 
 def live_refresh_seconds(health: dict[str, Any] | None = None, *, default: int = 2) -> int:
+    import api_client
+
     raw = (health or {}).get("dashboard_refresh_seconds") or default
     try:
         val = int(raw)
     except (TypeError, ValueError):
         val = default
+    if api_client.is_cloud_runtime() or api_client.is_embedded_backend():
+        return max(8, min(30, val))
     return max(2, min(30, val))
 
 
@@ -453,7 +457,12 @@ def format_analysis_speed_line(health: dict[str, Any] | None = None, extra_metri
 
 
 def render_sidebar(health: dict[str, Any] | None = None) -> None:
+    import api_client
+
     with st.sidebar:
+        conn_info = api_client.backend_connection_info()
+        is_embedded = bool(conn_info.get("is_embedded"))
+        is_cloud = bool(conn_info.get("is_cloud"))
         observe = (health or {}).get("observe_only_mode", True)
         auto_send = (health or {}).get("auto_send_enabled", False)
         db_ok = (health or {}).get("db", "ok") == "ok"
@@ -469,6 +478,10 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
         db_backend = (health or {}).get("db_backend", "")
         if not db_ok:
             db_text = "DB Offline"
+        elif is_cloud and is_embedded:
+            db_text = "Cloud Sandbox DB (Connect Bridge)"
+        elif is_cloud and not is_embedded:
+            db_text = "Live Remote API Connected"
         elif db_backend == "sqlite":
             db_text = "Local SQLite Store"
         else:
@@ -669,19 +682,31 @@ def render_chat_timeline(messages: list[dict[str, Any]]) -> None:
     st.markdown("".join(chunks), unsafe_allow_html=True)
 
 
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_dl_bytes(base_url: str, token_sig: str, which: str, kind: str, cache_tag: str) -> bytes:
+    import api_client
+
+    _ = (base_url, token_sig, cache_tag)
+    return api_client.get_bytes(
+        "/integrations/sheets/verification/download",
+        {"which": which, "kind": kind},
+    )
+
+
 def _render_dl_row(
     api_client_mod: Any,
     specs: list[tuple[str, str, str, str, str]],
     *,
     key_prefix: str,
+    cache_tag: str = "",
 ) -> None:
+    conn = api_client_mod.backend_connection_info() if hasattr(api_client_mod, "backend_connection_info") else {}
+    base_url = str(conn.get("url") or "")
+    tok = str(st.session_state.get("token") or "")[-12:]
     cols = st.columns(len(specs))
     for idx, (which, kind, label, fname, mime) in enumerate(specs):
         try:
-            payload = api_client_mod.get_bytes(
-                "/integrations/sheets/verification/download",
-                {"which": which, "kind": kind},
-            )
+            payload = _cached_dl_bytes(base_url, tok, which, kind, cache_tag)
         except Exception:
             payload = b""
         cols[idx].download_button(
@@ -717,6 +742,7 @@ def render_quick_verification_downloads(api_client_mod: Any, *, key_prefix: str 
         f"Delta: **+{diff.get('added_count', 0)} new / {diff.get('modified_count', 0)} updated** · "
         f"Status: **{diff.get('verification_status', 'VERIFIED')}**"
     )
+    tag = f"{old_lbl}:{new_lbl}:{diff.get('old_sha256', '')}:{diff.get('new_sha256', '')}"
     _render_dl_row(
         api_client_mod,
         [
@@ -726,6 +752,7 @@ def render_quick_verification_downloads(api_client_mod: Any, *, key_prefix: str 
             ("bundle", "leads", "📦 Full Pack (.zip)", f"SmartLead-Verification-Old-{old_lbl}_vs_New-{new_lbl}.zip", "application/zip"),
         ],
         key_prefix=key_prefix,
+        cache_tag=tag,
     )
 
 
@@ -808,13 +835,14 @@ def render_daily_verification_panel(
         ]
     )
 
+    tag = f"{old_lbl}:{new_lbl}:{diff.get('old_sha256', '')}:{diff.get('new_sha256', '')}"
     xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     xlsx_specs = [
         ("new_xlsx", "leads", f"✨ Download New Sheet ({new_lbl}).xlsx", f"SmartLead-NEW-Sheet-{new_lbl}.xlsx", xlsx_mime),
         ("old_xlsx", "leads", f"📜 Download Old Sheet ({old_lbl}).xlsx", f"SmartLead-OLD-Sheet-{old_lbl}.xlsx", xlsx_mime),
         ("comparison_xlsx", "leads", f"⚖️ Old vs New Comparison ({old_lbl} vs {new_lbl}).xlsx", f"SmartLead-Verification-Comparison-{old_lbl}_vs_{new_lbl}.xlsx", xlsx_mime),
     ]
-    _render_dl_row(api_client_mod, xlsx_specs, key_prefix=f"{key_prefix}_xlsx")
+    _render_dl_row(api_client_mod, xlsx_specs, key_prefix=f"{key_prefix}_xlsx", cache_tag=tag)
 
     dl_specs = [
         ("bundle", "leads", f"📦 Complete Verification Pack ({old_lbl} vs {new_lbl}).zip", f"SmartLead-Verification-Old-{old_lbl}_vs_New-{new_lbl}.zip", "application/zip"),
@@ -824,8 +852,8 @@ def render_daily_verification_panel(
         ("old", "messages", f"💬 Old Sheet Messages ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppMessages-{old_lbl}.csv", "text/csv"),
         ("new", "messages", f"⚡ New Sheet Messages ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppMessages-{new_lbl}.csv", "text/csv"),
     ]
-    _render_dl_row(api_client_mod, dl_specs[:2], key_prefix=f"{key_prefix}_r1")
-    _render_dl_row(api_client_mod, dl_specs[2:], key_prefix=f"{key_prefix}_r2")
+    _render_dl_row(api_client_mod, dl_specs[:2], key_prefix=f"{key_prefix}_r1", cache_tag=tag)
+    _render_dl_row(api_client_mod, dl_specs[2:], key_prefix=f"{key_prefix}_r2", cache_tag=tag)
 
     tab_diff, tab_old, tab_new, tab_hist = st.tabs(
         [

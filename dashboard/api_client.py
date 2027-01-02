@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -30,6 +31,8 @@ _SECRET_KEYS = (
     "GOOGLE_SHEET_ANALYTICS_TAB",
     "GOOGLE_SHEET_OLD_TAB",
     "GOOGLE_SHEET_VERIFICATION_TAB",
+    "GOOGLE_SERVICE_ACCOUNT_FILE",
+    "GOOGLE_SERVICE_ACCOUNT_JSON",
     "GOOGLE_APPS_SCRIPT_URL",
     "GOOGLE_APPS_SCRIPT_SECRET",
     "GOOGLE_SHEET_AUTO_SYNC_ENABLED",
@@ -68,6 +71,15 @@ def _sync_streamlit_secrets_to_env() -> None:
     except Exception:
         pass
 
+    try:
+        gcp_sa = secrets_obj.get("gcp_service_account")
+        if gcp_sa:
+            sa_dict = dict(gcp_sa)
+            if sa_dict.get("client_email") and sa_dict.get("private_key"):
+                os.environ.setdefault("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps(sa_dict))
+    except Exception:
+        pass
+
 
 _sync_streamlit_secrets_to_env()
 API_BASE_URL = (os.getenv("API_BASE_URL") or "http://localhost:8000").strip().rstrip("/")
@@ -75,16 +87,30 @@ API_BASE_URL = (os.getenv("API_BASE_URL") or "http://localhost:8000").strip().rs
 _CACHE_LOCK = threading.Lock()
 _BACKEND_STATE: dict[str, Any] = {
     "url": "",
+    "configured_url": API_BASE_URL,
     "is_embedded": False,
+    "fallback_reason": "",
     "checked_at": 0.0,
 }
+
+
+def is_cloud_runtime() -> bool:
+    """True when running inside Streamlit Community Cloud / headless Linux container without .env."""
+    repo_root = Path(__file__).resolve().parents[1]
+    has_env = (repo_root / ".env").exists() or (repo_root / "backend" / ".env").exists()
+    return not has_env
+
+
+def clear_backend_cache() -> None:
+    with _CACHE_LOCK:
+        _BACKEND_STATE.update({"url": "", "checked_at": 0.0, "fallback_reason": ""})
 
 
 @st.cache_resource(show_spinner=False)
 def _shared_http_client() -> httpx.Client:
     return httpx.Client(
-        timeout=httpx.Timeout(20.0, connect=2.5),
-        limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
+        timeout=httpx.Timeout(25.0, connect=4.5),
+        limits=httpx.Limits(max_keepalive_connections=16, max_connections=40),
         follow_redirects=True,
     )
 
@@ -126,7 +152,7 @@ def _start_embedded_fastapi_server() -> str:
         os.environ.setdefault("GOOGLE_SHEET_ID", "1X5VmNqhYG5nLYN5sh8kscA0s3gDMBWCrby4UCrdtt98")
         os.environ.setdefault("GOOGLE_SHEET_AUTO_SYNC_ENABLED", "true")
         os.environ.setdefault("GOOGLE_SHEET_SYNC_INTERVAL_SECONDS", "15")
-        os.environ.setdefault("DASHBOARD_REFRESH_SECONDS", "2")
+        os.environ.setdefault("DASHBOARD_REFRESH_SECONDS", "8")
     elif not os.getenv("DATABASE_URL"):
         local_db = repo_root / "smartlead_local.db"
         os.environ.setdefault("DATABASE_URL", f"sqlite:///{local_db.as_posix()}")
@@ -150,42 +176,120 @@ def _start_embedded_fastapi_server() -> str:
     thread.start()
 
     base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 25.0
     while time.monotonic() < deadline:
-        if _probe_health(base_url, timeout=0.5):
+        if _probe_health(base_url, timeout=0.6):
             return base_url
-        time.sleep(0.1)
-    return base_url
+        time.sleep(0.15)
+    raise RuntimeError(f"Embedded FastAPI server failed healthcheck on {base_url} within 25s")
+
+
+def _configured_base_url() -> str:
+    try:
+        if st.session_state.get("live_api_base_url"):
+            override = str(st.session_state["live_api_base_url"]).strip().rstrip("/")
+            if override.startswith(("http://", "https://")):
+                return override
+    except Exception:
+        pass
+    return (os.getenv("API_BASE_URL") or API_BASE_URL or "http://localhost:8000").strip().rstrip("/")
 
 
 def _resolve_base_url(*, force_recheck: bool = False) -> str:
-    configured = (os.getenv("API_BASE_URL") or API_BASE_URL or "http://localhost:8000").strip().rstrip("/")
+    configured = _configured_base_url()
     now = time.monotonic()
 
     with _CACHE_LOCK:
         cached_url = _BACKEND_STATE["url"]
+        cached_cfg = _BACKEND_STATE.get("configured_url", "")
         is_embedded = bool(_BACKEND_STATE["is_embedded"])
         age = now - float(_BACKEND_STATE["checked_at"])
         ttl = 45.0 if is_embedded else 15.0
-        if not force_recheck and cached_url and age < ttl:
+        if not force_recheck and cached_url and cached_cfg == configured and age < ttl:
             return cached_url
 
-    probe_timeout = 1.0 if "localhost" in configured or "127.0.0.1" in configured else 2.5
-    if _probe_health(configured, timeout=probe_timeout):
+    is_local = "localhost" in configured or "127.0.0.1" in configured
+    probe_timeout = 1.0 if is_local else 5.0
+    reachable = _probe_health(configured, timeout=probe_timeout)
+    if not reachable and not is_local:
+        reachable = _probe_health(configured, timeout=probe_timeout)
+    if reachable:
         with _CACHE_LOCK:
-            _BACKEND_STATE.update({"url": configured, "is_embedded": False, "checked_at": now})
+            _BACKEND_STATE.update(
+                {
+                    "url": configured,
+                    "configured_url": configured,
+                    "is_embedded": False,
+                    "fallback_reason": "",
+                    "checked_at": now,
+                }
+            )
         return configured
 
+    fallback_msg = "" if is_local else f"Configured remote API `{configured}` was unreachable; using Embedded Cloud fallback."
     embedded_url = _start_embedded_fastapi_server()
     with _CACHE_LOCK:
-        _BACKEND_STATE.update({"url": embedded_url, "is_embedded": True, "checked_at": now})
+        _BACKEND_STATE.update(
+            {
+                "url": embedded_url,
+                "configured_url": configured,
+                "is_embedded": True,
+                "fallback_reason": fallback_msg,
+                "checked_at": now,
+            }
+        )
     return embedded_url
+
+
+def is_embedded_backend() -> bool:
+    with _CACHE_LOCK:
+        return bool(_BACKEND_STATE.get("is_embedded"))
+
+
+def backend_connection_info() -> dict[str, Any]:
+    with _CACHE_LOCK:
+        return {
+            "url": _BACKEND_STATE.get("url") or "",
+            "configured_url": _BACKEND_STATE.get("configured_url") or API_BASE_URL,
+            "is_embedded": bool(_BACKEND_STATE.get("is_embedded")),
+            "fallback_reason": _BACKEND_STATE.get("fallback_reason") or "",
+            "is_cloud": is_cloud_runtime(),
+        }
+
+
+def connect_live_backend_url(url: str, *, email: str = "", password: str = "") -> tuple[bool, str]:
+    """Validate and switch active session onto a live HTTPS FastAPI backend URL."""
+    clean = url.strip().rstrip("/")
+    if not clean.startswith(("http://", "https://")):
+        return False, "Enter a valid URL starting with http:// or https://"
+    if not _probe_health(clean, timeout=6.0):
+        return False, f"Could not reach `{clean}/health`. Confirm the backend/tunnel is online."
+    st.session_state["live_api_base_url"] = clean
+    clear_backend_cache()
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    if email and password:
+        try:
+            resp = _shared_http_client().post(
+                f"{clean}/auth/login",
+                json={"email": email.strip(), "password": password},
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            st.session_state["token"] = data["access_token"]
+            st.session_state["owner_email"] = email.strip()
+        except Exception as exc:
+            return True, f"Connected to `{clean}`, please re-sign in once to refresh your token ({exc})."
+    return True, f"Connected live to `{clean}`!"
 
 
 def backend_mode_label() -> str:
     with _CACHE_LOCK:
         if _BACKEND_STATE["is_embedded"]:
-            return "Embedded Cloud Backend"
+            return "Embedded Cloud Sandbox" if is_cloud_runtime() else "Embedded FastAPI Store"
         if _BACKEND_STATE["url"]:
             return "Connected FastAPI Server"
     return "Connecting"

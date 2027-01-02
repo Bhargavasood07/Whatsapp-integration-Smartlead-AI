@@ -1,13 +1,12 @@
 """Gemini structured output & 768-dim embedding service using google-genai SDK."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
 import math
 from typing import Any
-
-from google import genai
-from google.genai import types
 
 from app.config import settings
 from app.schemas import GeminiAnalysis, MarketingAnalysis
@@ -89,16 +88,20 @@ class GeminiService:
             else embedding_dimensions
         )
         self.max_retries = max_retries
-        self._client: genai.Client | None = None
+        self._client: Any = None
 
-    def _get_client(self) -> genai.Client:
+    def _get_client(self) -> Any:
         if not self.api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
         if self._client is None:
+            from google import genai
+
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
     def embed_text_sync(self, text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
+        from google.genai import types
+
         client = self._get_client()
         response = client.models.embed_content(
             model=self.embedding_model,
@@ -134,6 +137,8 @@ class GeminiService:
         customer_memory: dict[str, Any] | None,
     ) -> GeminiAnalysis:
         client = self._get_client()
+        from google.genai import types
+
         mem_text = json.dumps(customer_memory or {}, default=str)
         prompt = (
             f"### Approved Business Facts\n{_format_facts(facts)}\n\n"
@@ -188,6 +193,8 @@ class GeminiService:
         raise RuntimeError(f"Gemini analysis failed: {last_exc}")
 
     def _classify_thread_sync(self, messages: list[dict[str, Any]]) -> MarketingAnalysis:
+        from google.genai import types
+
         response = self._get_client().models.generate_content(
             model=self.model,
             contents=f"### Thread (oldest first)\n{_format_history(messages)}",

@@ -6,6 +6,8 @@ Supports both:
 2. Optional Confidential/Redirect Web OAuth2 (`MS_CLIENT_SECRET`, `MS_REDIRECT_URI`).
 """
 
+from __future__ import annotations
+
 import asyncio
 import io
 import logging
@@ -15,9 +17,6 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-import msal
-from cryptography.fernet import Fernet
-from openpyxl import Workbook
 
 from app.config import settings
 from app.db import pool
@@ -51,10 +50,14 @@ class ExcelPersonalAccountError(ExcelSyncError):
 
 
 def generate_fernet_key() -> str:
+    from cryptography.fernet import Fernet
+
     return Fernet.generate_key().decode("utf-8")
 
 
-def _get_fernet() -> Fernet:
+def _get_fernet() -> Any:
+    from cryptography.fernet import Fernet
+
     key = settings.excel_token_encryption_key.strip()
     if not key:
         raise ExcelSyncError(
@@ -81,6 +84,8 @@ def _workbook_url(file_path: str | None = None) -> str:
 
 def build_initial_workbook_bytes() -> bytes:
     """Create a starter `.xlsx` workbook containing the 9 header columns for `WhatsAppMessages`."""
+    from openpyxl import Workbook
+
     wb = Workbook()
     ws = wb.active
     ws.title = "Messages"
@@ -142,7 +147,9 @@ class ExcelOnlineService:
     def _token_endpoint(self) -> str:
         return f"{self._authority()}/oauth2/v2.0/token"
 
-    def _msal_app(self) -> msal.ClientApplication:
+    def _msal_app(self) -> Any:
+        import msal
+
         client_id = settings.effective_excel_client_id
         if not client_id:
             raise ExcelSyncError("EXCEL_CLIENT_ID is not configured.")

@@ -48,18 +48,28 @@ if not st.session_state.get("token"):
 try:
     health = api_client.get("/health")
     ui_theme.render_sidebar(health)
+except httpx.HTTPStatusError as exc:
+    ui_theme.render_sidebar()
+    if exc.response.status_code == 401:
+        st.session_state.pop("token", None)
+        st.rerun()
+    st.error(f"Could not reach FastAPI backend: {exc}")
+    st.stop()
 except Exception as exc:
     ui_theme.render_sidebar()
     st.error(f"Could not reach FastAPI backend: {exc}")
     st.stop()
 
+conn_info = api_client.backend_connection_info()
 refresh_secs = ui_theme.live_refresh_seconds(health, default=2)
 sheet_url = health.get("google_sheet_url") or ""
 
 hero_badges = '<span class="badge b-pos">Manual Chat Mode · Zero Auto-Replies</span>'
 if sheet_url:
     hero_badges += '<span class="badge b-pos">Google Sheet Sync ≤ 30s</span>'
-if health.get("local_demo_mode"):
+if conn_info.get("is_cloud") and conn_info.get("is_embedded"):
+    hero_badges += '<span class="badge b-warm">Cloud Standalone Preview · Bridge Recommended</span>'
+elif health.get("local_demo_mode"):
     hero_badges += '<span class="badge b-warm">Local Preview Mode</span>'
 
 ui_theme.render_hero(
@@ -67,6 +77,50 @@ ui_theme.render_hero(
     "Real-time WhatsApp analysis, Hot / Warm / Cold bifurcation & 2-way Google Sheet sync within 30s",
     hero_badges,
 )
+
+if conn_info.get("fallback_reason"):
+    st.warning(conn_info["fallback_reason"])
+
+if conn_info.get("is_cloud") or conn_info.get("is_embedded"):
+    with st.expander(
+        "🌐 Cloud Bridge · Connect Live Localhost Backend (:8000) for Real WhatsApp & Google Sheet Data"
+        if conn_info.get("is_embedded")
+        else f"🌐 Connected Live Remote Backend: `{conn_info.get('url')}`",
+        expanded=False,
+    ):
+        st.caption(
+            "Streamlit Cloud runs in an isolated container and cannot directly reach `localhost:8000`, `localhost:2785` (OpenWA), "
+            "or local Google OAuth unless bridged. Point `API_BASE_URL` in Streamlit Secrets (or enter a live HTTPS tunnel URL below) "
+            "to mirror `http://127.0.0.1:8501/` 1:1 with real WhatsApp chats, OpenWA status & Google Sheet sync."
+        )
+        with st.form("cloud_live_bridge_form"):
+            b1, b2 = st.columns([2.2, 1.2])
+            bridge_url = b1.text_input(
+                "Live Backend HTTPS URL (e.g. Cloudflare Tunnel to port 8000)",
+                value=st.session_state.get("live_api_base_url") or "",
+                placeholder="https://your-api-tunnel.trycloudflare.com",
+            )
+            bridge_pwd = b2.text_input(
+                "Confirm Password (to authenticate on remote backend)",
+                type="password",
+                placeholder="Optional if same JWT",
+            )
+            c_btn1, c_btn2 = st.columns([1.4, 1.0])
+            if c_btn1.form_submit_button("🔌 Connect Live Backend", type="primary"):
+                ok, msg = api_client.connect_live_backend_url(
+                    bridge_url,
+                    email=st.session_state.get("owner_email") or "owner@omission.in",
+                    password=bridge_pwd,
+                )
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+            if c_btn2.form_submit_button("Reset to Cloud Embedded"):
+                st.session_state.pop("live_api_base_url", None)
+                api_client.clear_backend_cache()
+                st.rerun()
 
 ctrl1, ctrl2, ctrl3 = st.columns([1.8, 1.3, 1.3])
 auto_refresh = ctrl1.toggle(f"⚡ Auto-Refresh Overview ({refresh_secs}s)", value=True, key="overview_auto_refresh")

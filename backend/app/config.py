@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     # Google Sheets CRM & Real-Time Two-Way Auto-Sync (Primary Sheet Destination)
     google_sheet_id: str = ""
     google_service_account_file: str = "credentials/google-service-account.json"
+    google_service_account_json: str = ""
     google_sheet_tab: str = "WhatsAppLeads"
     google_sheet_messages_tab: str = "WhatsAppMessages"
     google_sheet_analytics_tab: str = "AnalyticsSummary"
@@ -198,7 +199,12 @@ class Settings(BaseSettings):
     customer_window_hours: int = 24
 
     # App settings
-    cors_origins: str = "http://localhost:8501,https://whatsapp-integration-smartlead-ai-xssawraebdfw7dhkyc7bgi.streamlit.app"
+    cors_origins: str = (
+        "http://localhost:8501,"
+        "http://127.0.0.1:8501,"
+        "https://whatsapp-integration-smartlead-ai-xssawraebdfw7dhkyc7bgi.streamlit.app,"
+        "https://whatsapp-integration-smartlead-ai-ec94tukzrjmxvtwrqexbtj.streamlit.app"
+    )
     log_level: str = "INFO"
     local_demo_mode: bool = False
 

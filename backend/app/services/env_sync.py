@@ -31,6 +31,7 @@ _ENV_TO_SETTING: dict[str, str] = {
     "GEMINI_API_KEY": "gemini_api_key",
     "GOOGLE_SHEET_ID": "google_sheet_id",
     "GOOGLE_SERVICE_ACCOUNT_FILE": "google_service_account_file",
+    "GOOGLE_SERVICE_ACCOUNT_JSON": "google_service_account_json",
     "GOOGLE_SHEET_TAB": "google_sheet_tab",
     "GOOGLE_SHEET_MESSAGES_TAB": "google_sheet_messages_tab",
     "GOOGLE_SHEET_ANALYTICS_TAB": "google_sheet_analytics_tab",
