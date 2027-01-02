@@ -57,6 +57,7 @@ _ENV_TO_SETTING: dict[str, str] = {
     "EXCEL_TOKEN_ENCRYPTION_KEY": "excel_token_encryption_key",
     "EXCEL_WORKBOOK_PATH": "excel_workbook_path",
     "EXCEL_TABLE_NAME": "excel_table_name",
+    "OWNER_EMAIL": "owner_email",
     "MS_CLIENT_ID": "ms_client_id",
     "MS_CLIENT_SECRET": "ms_client_secret",
     "MS_TENANT_ID": "ms_tenant_id",
@@ -190,8 +191,11 @@ def persist_env_updates(
     )
     written: list[str] = []
     for target in targets:
-        upsert_env_file(target, clean_updates)
-        written.append(str(target))
+        try:
+            upsert_env_file(target, clean_updates)
+            written.append(str(target))
+        except OSError as exc:
+            logger.debug("Skipping .env write for %s (%s)", target, exc)
 
     apply_runtime_settings(clean_updates)
 

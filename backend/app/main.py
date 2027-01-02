@@ -1,4 +1,6 @@
+import asyncio
 from contextlib import asynccontextmanager
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,9 +29,36 @@ from app.services.sheets import get_last_analysis_metrics
 async def lifespan(_: FastAPI):
     configure_logging(settings.log_level)
     await pool.open()
+    sync_task: asyncio.Task | None = None
+    if os.getenv("SMARTLEAD_ENABLE_INAPP_SYNC", "").lower() in ("1", "true", "yes"):
+        from app.services.sheet_verification import ensure_daily_rollover_if_due
+        from app.services.sheets import sync_google_sheet_bidirectional
+
+        async def _inapp_sync_loop() -> None:
+            await asyncio.sleep(1.5)
+            while True:
+                try:
+                    if pool.is_open:
+                        async with pool.connection() as conn:
+                            await ensure_daily_rollover_if_due(conn)
+                            if settings.google_sheet_auto_sync_enabled and settings.google_sheet_id.strip():
+                                await sync_google_sheet_bidirectional(conn, force_push=False, pull_edits=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                await asyncio.sleep(float(settings.effective_sheet_sync_interval))
+
+        sync_task = asyncio.create_task(_inapp_sync_loop())
     try:
         yield
     finally:
+        if sync_task is not None:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
         await pool.close()
 
 

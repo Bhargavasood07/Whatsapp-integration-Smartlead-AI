@@ -8,7 +8,7 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.config import settings
+from app.config import _DEFAULT_OWNER_PASSWORD_HASH, settings
 
 logger = logging.getLogger(__name__)
 security = HTTPBearer(auto_error=False)
@@ -24,6 +24,11 @@ def hash_password(password: str, salt: str | None = None) -> str:
 
 
 def verify_password(plain_password: str) -> bool:
+    if settings.owner_password and (
+        not settings.owner_password_hash
+        or settings.owner_password_hash == _DEFAULT_OWNER_PASSWORD_HASH
+    ):
+        return hmac.compare_digest(plain_password, settings.owner_password)
     if settings.owner_password_hash:
         parts = settings.owner_password_hash.split("$")
         if len(parts) != 3 or parts[0] != "pbkdf2_sha256":

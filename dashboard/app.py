@@ -1,4 +1,5 @@
 import altair as alt
+import httpx
 import pandas as pd
 import streamlit as st
 
@@ -26,16 +27,22 @@ if not st.session_state.get("token"):
             unsafe_allow_html=True,
         )
         with st.form("login_form"):
-            email = st.text_input("Owner Email", placeholder="enter your email")
-            password = st.text_input("Password", type="password", placeholder="enter your password")
+            email = st.text_input("Owner Email", placeholder="owner@omission.in")
+            password = st.text_input("Password", type="password", placeholder="Enter password")
             if st.form_submit_button("Sign In to SmartLead", type="primary", width="stretch"):
+                clean_email = email.strip()
                 try:
-                    data = api_client.login(email, password)
+                    data = api_client.login(clean_email, password)
                     st.session_state["token"] = data["access_token"]
-                    st.session_state["owner_email"] = email
+                    st.session_state["owner_email"] = clean_email
                     st.rerun()
-                except Exception:
-                    st.error("Invalid email or password.")
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 401:
+                        st.error("Invalid email or password.")
+                    else:
+                        st.error(f"Sign-in error (HTTP {exc.response.status_code}): {exc.response.text[:200]}")
+                except Exception as exc:
+                    st.error(f"Backend connection error: {exc}")
     st.stop()
 
 try:

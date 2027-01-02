@@ -12,6 +12,7 @@ data/*
 !data/sample_eval_questions.json
 backups/
 *.db
+*.db-*
 *.sql.gz
 *.sql.gpg
 *.txt.export

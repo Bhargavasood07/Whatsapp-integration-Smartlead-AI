@@ -1,7 +1,10 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+import socket
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -36,6 +39,24 @@ class DatabasePool:
             return
 
         if self._pool is None:
+            if settings.local_demo_mode:
+                proactor_cls = getattr(asyncio, "ProactorEventLoop", None)
+                try:
+                    if proactor_cls and isinstance(asyncio.get_running_loop(), proactor_cls):
+                        self._open_sqlite(_DEFAULT_SQLITE)
+                        return
+                except RuntimeError:
+                    pass
+                parsed = urlparse(conninfo)
+                if parsed.hostname:
+                    try:
+                        with socket.create_connection((parsed.hostname, parsed.port or 5432), timeout=0.25):
+                            pass
+                    except OSError:
+                        logger.info("PostgreSQL not listening at %s; using local SQLite store cleanly.", parsed.hostname)
+                        self._open_sqlite(_DEFAULT_SQLITE)
+                        return
+
             pool_obj = AsyncConnectionPool(
                 conninfo=conninfo,
                 min_size=1,

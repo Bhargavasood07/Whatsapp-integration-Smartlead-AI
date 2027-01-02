@@ -3,6 +3,11 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEFAULT_OWNER_PASSWORD_HASH = (
+    "pbkdf2_sha256$9a33052bf29fdc05debedc7b26218a5a$"
+    "851083ad6ad17b92207673f3eebdd4a2d7e5aaf776508a0533a73186a4098b02"
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -177,8 +182,8 @@ class Settings(BaseSettings):
     # Auth
     jwt_secret: str = "dev-insecure-secret-change-in-production"
     jwt_expire_hours: int = 24
-    owner_email: str = "owner@example.com"
-    owner_password_hash: str = ""
+    owner_email: str = "owner@omission.in"
+    owner_password_hash: str = _DEFAULT_OWNER_PASSWORD_HASH
     owner_password: str = ""
 
     # Hybrid reply rules & safety limits
@@ -193,7 +198,7 @@ class Settings(BaseSettings):
     customer_window_hours: int = 24
 
     # App settings
-    cors_origins: str = "http://localhost:8501"
+    cors_origins: str = "http://localhost:8501,https://whatsapp-integration-smartlead-ai-xssawraebdfw7dhkyc7bgi.streamlit.app"
     log_level: str = "INFO"
     local_demo_mode: bool = False
 

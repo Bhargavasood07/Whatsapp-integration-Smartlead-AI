@@ -292,7 +292,7 @@ def test_daily_sheet_verification_rollover_diff_and_downloads(tmp_path, monkeypa
         assert diff["added_count"] >= 1
         assert diff["old_sha256"] == old_sha_initial or diff["old_sha256"] != diff["new_sha256"]
         assert diff["old_sha256"] != diff["new_sha256"]
-        assert any(r["Phone Number"] == "+919555444333" and r["Status"] == "ADDED" for r in diff["diff_rows"])
+        assert any(r["Phone Number"] == "+919555444333" and r["Status"] == "NEW" for r in diff["diff_rows"])
 
         # 4. Old Sheet download vs New Sheet download vs Diff CSV vs Complete Verification ZIP
         old_csv = client.get("/integrations/sheets/verification/download?which=old&kind=leads", headers=headers)
@@ -308,7 +308,7 @@ def test_daily_sheet_verification_rollover_diff_and_downloads(tmp_path, monkeypa
 
         diff_csv = client.get("/integrations/sheets/verification/download?which=diff", headers=headers)
         assert diff_csv.status_code == 200
-        assert "ADDED" in diff_csv.text
+        assert "NEW" in diff_csv.text
         assert "+919555444333" in diff_csv.text
 
         zip_resp = client.get("/integrations/sheets/verification/download?which=bundle", headers=headers)
@@ -339,3 +339,28 @@ def test_openwa_and_google_sheets_n8n_workflows_valid():
             for branch in outputs.get("main", []):
                 for edge in branch:
                     assert edge["node"] in names, f"Missing target node {edge['node']} in {fname}"
+
+
+def test_cloud_default_owner_credentials_and_password_override(monkeypatch):
+    from app.config import Settings, _DEFAULT_OWNER_PASSWORD_HASH
+    from app.auth import verify_password
+
+    cloud_defaults = Settings(_env_file=None)
+    assert cloud_defaults.owner_email == "owner@omission.in"
+    assert cloud_defaults.owner_password_hash == _DEFAULT_OWNER_PASSWORD_HASH
+
+    monkeypatch.setattr(settings, "owner_email", cloud_defaults.owner_email)
+    monkeypatch.setattr(settings, "owner_password_hash", cloud_defaults.owner_password_hash)
+    monkeypatch.setattr(settings, "owner_password", "")
+
+    with TestClient(app) as client:
+        ok = client.post("/auth/login", json={"email": "  owner@omission.in ", "password": "omission2026"})
+        assert ok.status_code == 200
+        assert ok.json()["access_token"]
+        bad = client.post("/auth/login", json={"email": "owner@omission.in", "password": "wrong-password"})
+        assert bad.status_code == 401
+
+    # Explicit OWNER_PASSWORD override supersedes default hash
+    monkeypatch.setattr(settings, "owner_password", "CustomOverride#99")
+    assert verify_password("CustomOverride#99") is True
+    assert verify_password("omission2026") is False
