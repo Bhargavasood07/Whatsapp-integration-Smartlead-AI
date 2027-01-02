@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any
 import zipfile
 
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
 from app.services.sheets import (
     SHEET_ANALYTICS_HEADERS,
     SHEET_LEAD_HEADERS,
@@ -102,6 +106,78 @@ def _compute_snapshot_sha256(lead_rows: list[dict[str, str]], msg_rows: list[dic
     return hashlib.sha256(payload).hexdigest()
 
 
+def _write_styled_sheet(
+    ws: Any,
+    headers: tuple[str, ...] | list[str],
+    rows: list[list[Any]],
+    *,
+    header_hex: str = "0F172A",
+    status_col: int | None = None,
+) -> None:
+    hdr_fill = PatternFill("solid", fgColor=header_hex)
+    hdr_font = Font(bold=True, color="F8FAFC")
+    status_fills = {
+        "NEW": PatternFill("solid", fgColor="DCFCE7"),
+        "UPDATED": PatternFill("solid", fgColor="FEF3C7"),
+        "REMOVED": PatternFill("solid", fgColor="FEE2E2"),
+    }
+
+    ws.append(list(headers))
+    for c_idx in range(1, max(len(headers), 1) + 1):
+        cell = ws.cell(row=1, column=c_idx)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+    for row in rows:
+        clean_row = ["" if v is None else str(v) for v in row]
+        ws.append(clean_row)
+        r_idx = ws.max_row
+        row_fill = None
+        if status_col is not None and 0 <= status_col < len(clean_row):
+            row_fill = status_fills.get(clean_row[status_col].upper())
+        for c_idx, val in enumerate(clean_row, start=1):
+            cell = ws.cell(row=r_idx, column=c_idx)
+            cell.number_format = "@"
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            if row_fill is not None:
+                cell.fill = row_fill
+
+    ws.freeze_panes = "A2"
+    for c_idx, header in enumerate(headers, start=1):
+        max_len = len(str(header))
+        for r_vals in rows[:200]:
+            if c_idx - 1 < len(r_vals):
+                max_len = max(max_len, min(len(str(r_vals[c_idx - 1] or "")), 42))
+        ws.column_dimensions[get_column_letter(c_idx)].width = max(12, min(max_len + 4, 44))
+
+
+def _build_snapshot_xlsx_bytes(
+    label: str,
+    lead_dicts: list[dict[str, str]],
+    msg_dicts: list[dict[str, str]],
+    *,
+    captured_at: str,
+) -> bytes:
+    wb = Workbook()
+    ws_leads = wb.active
+    ws_leads.title = "WhatsAppLeads"
+    lead_rows = [[r.get(h, "") for h in SHEET_LEAD_HEADERS] for r in lead_dicts]
+    _write_styled_sheet(ws_leads, list(SHEET_LEAD_HEADERS), lead_rows, header_hex="0F172A")
+
+    ws_msgs = wb.create_sheet("WhatsAppMessages")
+    msg_rows = [[m.get(h, "") for h in SHEET_MESSAGE_HEADERS] for m in msg_dicts[:500]]
+    _write_styled_sheet(ws_msgs, list(SHEET_MESSAGE_HEADERS), msg_rows, header_hex="1E293B")
+
+    ws_ana = wb.create_sheet("AnalyticsSummary")
+    ana_rows = build_analytics_matrix(lead_dicts, len(msg_dicts), synced_at_str=captured_at)
+    _write_styled_sheet(ws_ana, list(SHEET_ANALYTICS_HEADERS), ana_rows, header_hex="115E59")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def _write_snapshot_dir(
     label: str,
     lead_dicts: list[dict[str, str]],
@@ -117,10 +193,13 @@ def _write_snapshot_dir(
     msgs_bytes = _rows_to_csv_bytes(SHEET_MESSAGE_HEADERS, msg_dicts)
     ana_rows = build_analytics_matrix(lead_dicts, len(msg_dicts), synced_at_str=captured_at)
     ana_bytes = _matrix_to_csv_bytes(SHEET_ANALYTICS_HEADERS, ana_rows)
+    xlsx_bytes = _build_snapshot_xlsx_bytes(label, lead_dicts, msg_dicts, captured_at=captured_at)
 
+    xlsx_path = target_dir / f"WhatsAppSheet_{label}.xlsx"
     (target_dir / "WhatsAppLeads.csv").write_bytes(leads_bytes)
     (target_dir / "WhatsAppMessages.csv").write_bytes(msgs_bytes)
     (target_dir / "AnalyticsSummary.csv").write_bytes(ana_bytes)
+    xlsx_path.write_bytes(xlsx_bytes)
 
     digest = _compute_snapshot_sha256(lead_dicts, msg_dicts)
     meta = {
@@ -133,6 +212,7 @@ def _write_snapshot_dir(
         "leads_csv": str(target_dir / "WhatsAppLeads.csv"),
         "messages_csv": str(target_dir / "WhatsAppMessages.csv"),
         "analytics_csv": str(target_dir / "AnalyticsSummary.csv"),
+        "xlsx_file": str(xlsx_path),
     }
     (target_dir / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
@@ -257,21 +337,67 @@ def compare_lead_snapshots(
 
 
 async def _fetch_pre_cutoff_snapshot(conn: Any, cutoff_iso: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Build initial historical baseline snapshot from messages recorded prior to today's IST midnight."""
+    """Build initial historical baseline snapshot strictly from leads & messages prior to today's IST midnight."""
     async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT
+                l.id AS id,
+                c.id AS cid,
+                c.phone,
+                c.name AS contact_name,
+                l.source,
+                l.score,
+                l.stage,
+                l.client_name,
+                l.sender_name,
+                l.quantity,
+                l.rate,
+                l.quality,
+                l.target_date,
+                l.order_size,
+                l.service_needed,
+                l.product_interest,
+                l.delivery_through,
+                l.urgency,
+                l.latest_intent,
+                l.followup_status,
+                l.notes,
+                l.insight_summary,
+                l.created_at,
+                l.updated_at,
+                (
+                    SELECT m2.body
+                    FROM messages m2
+                    WHERE m2.contact_id = c.id AND CAST(m2.sent_at AS TEXT) < %s
+                    ORDER BY m2.sent_at DESC
+                    LIMIT 1
+                ) AS last_message_body
+            FROM leads l
+            JOIN contacts c ON c.id = l.contact_id
+            WHERE CAST(l.created_at AS TEXT) < %s
+               OR EXISTS (
+                   SELECT 1 FROM messages m0
+                   WHERE m0.contact_id = c.id AND CAST(m0.sent_at AS TEXT) < %s
+               )
+            ORDER BY l.updated_at DESC
+            """,
+            (cutoff_iso, cutoff_iso, cutoff_iso),
+        )
+        old_lead_rows = await cur.fetchall()
+
         await cur.execute(
             """
             SELECT
                 m.id, m.wamid, m.body, m.raw_type, m.direction, m.sent_at,
                 c.id AS cid, c.phone, c.name AS customer_name,
-                l.id AS lid, l.client_name, l.sender_name, l.score AS lead_score,
-                l.stage, l.quantity, l.rate, l.quality, l.target_date, l.order_size,
+                l.client_name, l.sender_name, l.score AS lead_score,
+                l.quantity, l.rate, l.quality, l.target_date, l.order_size,
                 l.service_needed, l.product_interest, l.delivery_through,
-                l.urgency, l.latest_intent, l.followup_status, l.notes, l.insight_summary,
                 'Archived (Old Sheet)' AS sheet_sync_status
             FROM messages m
             JOIN contacts c ON c.id = m.contact_id
-            LEFT JOIN leads l ON l.contact_id = c.id
+            JOIN leads l ON l.contact_id = c.id
             WHERE CAST(m.sent_at AS TEXT) < %s
             ORDER BY m.sent_at DESC
             LIMIT 1000
@@ -281,35 +407,15 @@ async def _fetch_pre_cutoff_snapshot(conn: Any, cutoff_iso: str) -> tuple[list[d
         old_raw_msgs = await cur.fetchall()
 
     msg_dicts = [message_dict_from_db_row(m) for m in old_raw_msgs]
-    seen_contacts: dict[str, dict[str, str]] = {}
-    for m in old_raw_msgs:
-        cid = str(m.get("cid") or m.get("phone") or "")
-        if not cid or cid in seen_contacts:
+    seen_ids: set[str] = set()
+    lead_dicts: list[dict[str, str]] = []
+    for row in old_lead_rows:
+        lid = str(row.get("id") or "")
+        if not lid or lid in seen_ids:
             continue
-        seen_contacts[cid] = lead_dict_from_db_row(
-            {
-                "id": m.get("lid") or cid,
-                "score": m.get("lead_score") or "Cold",
-                "client_name": m.get("client_name") or m.get("customer_name") or m.get("phone"),
-                "sender_name": m.get("sender_name") or m.get("customer_name") or m.get("phone"),
-                "phone": m.get("phone"),
-                "quantity": m.get("quantity"),
-                "rate": m.get("rate"),
-                "quality": m.get("quality"),
-                "target_date": m.get("target_date"),
-                "order_size": m.get("order_size"),
-                "service_needed": m.get("service_needed") or m.get("product_interest"),
-                "delivery_through": m.get("delivery_through"),
-                "stage": m.get("stage") or "Interested",
-                "urgency": m.get("urgency") or "low",
-                "latest_intent": m.get("latest_intent") or "",
-                "followup_status": m.get("followup_status") or "pending",
-                "notes": m.get("notes") or m.get("insight_summary") or "",
-                "last_message_body": m.get("body") or "",
-                "updated_at": m.get("sent_at"),
-            }
-        )
-    return list(seen_contacts.values()), msg_dicts
+        seen_ids.add(lid)
+        lead_dicts.append(lead_dict_from_db_row(row))
+    return lead_dicts, msg_dicts
 
 
 async def run_daily_verification_rollover(
@@ -434,8 +540,84 @@ async def get_verification_report_bundle(conn: Any) -> dict[str, Any]:
     }
 
 
+def build_single_snapshot_xlsx_bytes(meta: dict[str, Any]) -> bytes:
+    """Return XLSX workbook bytes for an Old or New daily snapshot (generating if needed)."""
+    xlsx_path = Path(str(meta.get("xlsx_file") or ""))
+    if xlsx_path.exists():
+        return xlsx_path.read_bytes()
+    leads = _read_csv_rows(Path(meta["leads_csv"])) if meta.get("leads_csv") else []
+    msgs = _read_csv_rows(Path(meta["messages_csv"])) if meta.get("messages_csv") else []
+    return _build_snapshot_xlsx_bytes(
+        str(meta.get("label") or "snapshot"),
+        leads,
+        msgs,
+        captured_at=str(meta.get("captured_at") or ""),
+    )
+
+
+def build_verification_comparison_xlsx_bytes(state: dict[str, Any]) -> bytes:
+    """Build multi-tab Old-vs-New Excel verification workbook for audit & finance sign-off."""
+    old_meta = state.get("old_snapshot") or {}
+    new_meta = state.get("new_snapshot") or {}
+    diff = state.get("diff") or {}
+
+    old_leads = _read_csv_rows(Path(old_meta["leads_csv"])) if old_meta.get("leads_csv") else []
+    new_leads = _read_csv_rows(Path(new_meta["leads_csv"])) if new_meta.get("leads_csv") else []
+
+    wb = Workbook()
+    ws_sum = wb.active
+    ws_sum.title = "Verification Summary"
+    summary_rows = [
+        ["Verification Status", str(diff.get("verification_status", "VERIFIED"))],
+        ["Verified At (UTC)", str(diff.get("verified_at", ""))],
+        ["Old Sheet Date", str(diff.get("old_date", ""))],
+        ["New Sheet Date", str(diff.get("new_date", ""))],
+        ["Old Sheet Leads", str(diff.get("old_lead_count", 0))],
+        ["New Sheet Leads", str(diff.get("new_lead_count", 0))],
+        ["Lead Delta", str(diff.get("lead_delta", 0))],
+        ["New Leads Today", str(diff.get("added_count", 0))],
+        ["Updated Leads Today", str(diff.get("modified_count", 0))],
+        ["Unchanged Leads", str(diff.get("unchanged_count", 0))],
+        ["Old Sheet Messages", str(diff.get("old_message_count", 0))],
+        ["New Sheet Messages", str(diff.get("new_message_count", 0))],
+        ["Message Delta", str(diff.get("message_delta", 0))],
+        ["Old Snapshot SHA-256", str(diff.get("old_sha256", ""))],
+        ["New Snapshot SHA-256", str(diff.get("new_sha256", ""))],
+    ]
+    _write_styled_sheet(ws_sum, ["Metric", "Value"], summary_rows, header_hex="1E3A8A")
+
+    ws_diff = wb.create_sheet("Old vs New Diff")
+    diff_headers = ["Status", "Phone Number", "Client Name", "Lead Score", "Service Needed", "Stage", "Changes"]
+    diff_rows = [[r.get(h, "") for h in diff_headers] for r in (diff.get("diff_rows") or [])]
+    _write_styled_sheet(ws_diff, diff_headers, diff_rows, header_hex="9A3412", status_col=0)
+
+    ws_new = wb.create_sheet("New Sheet (Today)")
+    _write_styled_sheet(
+        ws_new,
+        list(SHEET_LEAD_HEADERS),
+        [[r.get(h, "") for h in SHEET_LEAD_HEADERS] for r in new_leads],
+        header_hex="065F46",
+    )
+
+    ws_old = wb.create_sheet("Old Sheet (Archived)")
+    _write_styled_sheet(
+        ws_old,
+        list(SHEET_LEAD_HEADERS),
+        [[r.get(h, "") for h in SHEET_LEAD_HEADERS] for r in old_leads],
+        header_hex="475569",
+    )
+
+    ws_hist = wb.create_sheet("Verification History")
+    _, hist_rows = get_verification_rows_for_sheet(state)
+    _write_styled_sheet(ws_hist, list(SHEET_VERIFICATION_HEADERS), hist_rows, header_hex="1E3A8A")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def build_verification_zip_bytes(state: dict[str, Any]) -> bytes:
-    """Package Old Sheet, New Sheet, Diff Report, and SHA-256 manifest into one ZIP for verification."""
+    """Package Old Sheet, New Sheet, XLSX workbooks, Diff Report, and SHA-256 manifest into one ZIP."""
     old_meta = state.get("old_snapshot") or {}
     new_meta = state.get("new_snapshot") or {}
     diff = state.get("diff") or {}
@@ -447,6 +629,7 @@ def build_verification_zip_bytes(state: dict[str, Any]) -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for slot, meta in (("old_sheet", old_meta), ("new_sheet", new_meta)):
             lbl = old_label if slot == "old_sheet" else new_label
+            prefix = "OldSheet" if slot == "old_sheet" else "NewSheet"
             for src_key, base_name in (
                 ("leads_csv", f"WhatsAppLeads_{lbl}.csv"),
                 ("messages_csv", f"WhatsAppMessages_{lbl}.csv"),
@@ -455,6 +638,7 @@ def build_verification_zip_bytes(state: dict[str, Any]) -> bytes:
                 p = Path(str(meta.get(src_key) or ""))
                 if p.exists():
                     zf.writestr(f"{slot}/{base_name}", p.read_bytes())
+            zf.writestr(f"{slot}/{prefix}_{lbl}.xlsx", build_single_snapshot_xlsx_bytes(meta))
 
         diff_headers = ["Status", "Phone Number", "Client Name", "Lead Score", "Service Needed", "Stage", "Changes"]
         diff_rows = [
@@ -472,6 +656,10 @@ def build_verification_zip_bytes(state: dict[str, Any]) -> bytes:
         zf.writestr(
             "verification/Old_vs_New_Verification_Report.csv",
             _matrix_to_csv_bytes(diff_headers, diff_rows),
+        )
+        zf.writestr(
+            f"verification/Verification_Comparison_{old_label}_vs_{new_label}.xlsx",
+            build_verification_comparison_xlsx_bytes(state),
         )
         zf.writestr(
             "verification/verification_manifest.json",

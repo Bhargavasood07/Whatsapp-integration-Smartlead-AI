@@ -24,6 +24,8 @@ from app.services.lead_extractor import extract_lead_order_fields
 from app.services.scoring import followup_plan_for
 from app.services.sheet_verification import (
     SHEET_VERIFICATION_HEADERS,
+    build_single_snapshot_xlsx_bytes,
+    build_verification_comparison_xlsx_bytes,
     build_verification_zip_bytes,
     ensure_daily_rollover_if_due,
     get_verification_report_bundle,
@@ -611,10 +613,10 @@ async def trigger_daily_sheet_rollover(
 
 @router.get("/verification/download", dependencies=[Depends(require_owner)])
 async def download_verification_artifact(
-    which: Literal["old", "new", "diff", "bundle"] = Query(default="bundle"),
+    which: Literal["old", "new", "diff", "bundle", "old_xlsx", "new_xlsx", "comparison_xlsx"] = Query(default="bundle"),
     kind: Literal["leads", "messages", "analytics"] = Query(default="leads"),
 ) -> Response:
-    """Download Old Sheet CSV, New Sheet CSV, Old-vs-New Diff CSV, or Complete Verification ZIP."""
+    """Download Old/New Sheet CSV or XLSX, Old-vs-New Diff CSV/XLSX, or Complete Verification ZIP."""
     if not pool.is_open:
         raise HTTPException(status_code=503, detail="Database pool is not initialized")
     async with pool.connection() as conn:
@@ -631,6 +633,27 @@ async def download_verification_artifact(
         return Response(
             content=zip_bytes,
             media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    if which in ("old_xlsx", "new_xlsx"):
+        meta_x = old_meta if which == "old_xlsx" else new_meta
+        lbl_x = old_lbl if which == "old_xlsx" else new_lbl
+        tag_x = "OLD" if which == "old_xlsx" else "NEW"
+        xlsx_bytes = build_single_snapshot_xlsx_bytes(meta_x)
+        fname = f"SmartLead-{tag_x}-Sheet-{lbl_x}.xlsx"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    if which == "comparison_xlsx":
+        xlsx_bytes = build_verification_comparison_xlsx_bytes(bundle)
+        fname = f"SmartLead-Verification-Comparison-{old_lbl}_vs_{new_lbl}.xlsx"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
 

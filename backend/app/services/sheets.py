@@ -853,11 +853,27 @@ def _sa_write_all_sync(
         q = f"'{tab}'" if " " in tab else tab
         service.spreadsheets().values().clear(spreadsheetId=sheet_id, range=f"{q}!A:Z", body={}).execute()
 
-    data_body = [{"range": f"'{tab}'!A1", "values": matrix} for tab, matrix in tabs_to_sync]
-    service.spreadsheets().values().batchUpdate(
-        spreadsheetId=sheet_id,
-        body={"valueInputOption": "USER_ENTERED", "data": data_body},
-    ).execute()
+    raw_data_body = [
+        {"range": f"'{tab}'!A1", "values": matrix}
+        for tab, matrix in tabs_to_sync
+        if tab != analytics_tab
+    ]
+    if raw_data_body:
+        service.spreadsheets().values().batchUpdate(
+            spreadsheetId=sheet_id,
+            body={"valueInputOption": "RAW", "data": raw_data_body},
+        ).execute()
+
+    formula_data_body = [
+        {"range": f"'{tab}'!A1", "values": matrix}
+        for tab, matrix in tabs_to_sync
+        if tab == analytics_tab
+    ]
+    if formula_data_body:
+        service.spreadsheets().values().batchUpdate(
+            spreadsheetId=sheet_id,
+            body={"valueInputOption": "USER_ENTERED", "data": formula_data_body},
+        ).execute()
 
 
 async def _apps_script_read_leads(lead_tab: str) -> list[dict[str, str]]:

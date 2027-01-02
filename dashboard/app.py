@@ -221,3 +221,5 @@ if auto_refresh and hasattr(st, "fragment"):
     _auto_overview_fragment()
 else:
     _render_overview_live()
+
+ui_theme.render_quick_verification_downloads(api_client, key_prefix="home_verify")

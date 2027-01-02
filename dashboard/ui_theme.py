@@ -651,16 +651,82 @@ def render_chat_timeline(messages: list[dict[str, Any]]) -> None:
     st.markdown("".join(chunks), unsafe_allow_html=True)
 
 
-def render_daily_verification_panel(api_client_mod: Any, *, key_prefix: str = "leads") -> None:
-    """Shared dashboard UI for daily Old vs New Google Sheet verification & CSV/ZIP downloads."""
-    import pandas as pd
+def _render_dl_row(
+    api_client_mod: Any,
+    specs: list[tuple[str, str, str, str, str]],
+    *,
+    key_prefix: str,
+) -> None:
+    cols = st.columns(len(specs))
+    for idx, (which, kind, label, fname, mime) in enumerate(specs):
+        try:
+            payload = api_client_mod.get_bytes(
+                "/integrations/sheets/verification/download",
+                {"which": which, "kind": kind},
+            )
+        except Exception:
+            payload = b""
+        cols[idx].download_button(
+            label=label,
+            data=payload,
+            file_name=fname,
+            mime=mime,
+            key=f"{key_prefix}_dl_{which}_{kind}",
+            disabled=not bool(payload),
+            width="stretch",
+        )
+
+
+def render_quick_verification_downloads(api_client_mod: Any, *, key_prefix: str = "home") -> None:
+    """Compact Home/Overview bar for 1-click Old & New sheet verification downloads."""
+    try:
+        vdata = api_client_mod.get("/integrations/sheets/verification/status")
+    except Exception:
+        return
+
+    old_snap = vdata.get("old_snapshot") or {}
+    new_snap = vdata.get("new_snapshot") or {}
+    diff = vdata.get("diff") or {}
+    old_lbl = str(old_snap.get("label") or diff.get("old_date") or "old")
+    new_lbl = str(new_snap.get("label") or diff.get("new_date") or "new")
+    xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
     st.divider()
-    st.subheader("📅 Daily Google Sheet Refresh & Old-vs-New Verification Downloads")
+    st.subheader("📅 Daily Google Sheet Verification · Old vs New Downloads")
     st.caption(
-        "Every day automatically preserves the previous verified snapshot as Old Sheet, refreshes today's New Sheet live, "
-        "computes SHA-256 integrity checksums & row deltas, and lets you download Old, New, Diff, and full ZIP verification packs."
+        f"Old Sheet (`{old_lbl}`): **{diff.get('old_lead_count', 0)} leads** · "
+        f"New Sheet (`{new_lbl}`): **{diff.get('new_lead_count', 0)} leads** · "
+        f"Delta: **+{diff.get('added_count', 0)} new / {diff.get('modified_count', 0)} updated** · "
+        f"Status: **{diff.get('verification_status', 'VERIFIED')}**"
     )
+    _render_dl_row(
+        api_client_mod,
+        [
+            ("new_xlsx", "leads", f"✨ New Sheet ({new_lbl}).xlsx", f"SmartLead-NEW-Sheet-{new_lbl}.xlsx", xlsx_mime),
+            ("old_xlsx", "leads", f"📜 Old Sheet ({old_lbl}).xlsx", f"SmartLead-OLD-Sheet-{old_lbl}.xlsx", xlsx_mime),
+            ("comparison_xlsx", "leads", "⚖️ Old vs New Report.xlsx", f"SmartLead-Verification-Comparison-{old_lbl}_vs_{new_lbl}.xlsx", xlsx_mime),
+            ("bundle", "leads", "📦 Full Pack (.zip)", f"SmartLead-Verification-Old-{old_lbl}_vs_New-{new_lbl}.zip", "application/zip"),
+        ],
+        key_prefix=key_prefix,
+    )
+
+
+def render_daily_verification_panel(
+    api_client_mod: Any,
+    *,
+    key_prefix: str = "leads",
+    show_header: bool = True,
+) -> None:
+    """Shared dashboard UI for daily Old vs New Google Sheet verification & XLSX/CSV/ZIP downloads."""
+    import pandas as pd
+
+    if show_header:
+        st.divider()
+        st.subheader("📅 Daily Google Sheet Refresh & Old-vs-New Verification Downloads")
+        st.caption(
+            "Every day automatically preserves the previous verified snapshot as Old Sheet, refreshes today's New Sheet live, "
+            "computes SHA-256 integrity checksums & row deltas, and lets you download Old, New, Diff, and full ZIP verification packs."
+        )
 
     try:
         vdata = api_client_mod.get("/integrations/sheets/verification/status")
@@ -724,46 +790,24 @@ def render_daily_verification_panel(api_client_mod: Any, *, key_prefix: str = "l
         ]
     )
 
+    xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    xlsx_specs = [
+        ("new_xlsx", "leads", f"✨ Download New Sheet ({new_lbl}).xlsx", f"SmartLead-NEW-Sheet-{new_lbl}.xlsx", xlsx_mime),
+        ("old_xlsx", "leads", f"📜 Download Old Sheet ({old_lbl}).xlsx", f"SmartLead-OLD-Sheet-{old_lbl}.xlsx", xlsx_mime),
+        ("comparison_xlsx", "leads", f"⚖️ Old vs New Comparison ({old_lbl} vs {new_lbl}).xlsx", f"SmartLead-Verification-Comparison-{old_lbl}_vs_{new_lbl}.xlsx", xlsx_mime),
+    ]
+    _render_dl_row(api_client_mod, xlsx_specs, key_prefix=f"{key_prefix}_xlsx")
+
     dl_specs = [
         ("bundle", "leads", f"📦 Complete Verification Pack ({old_lbl} vs {new_lbl}).zip", f"SmartLead-Verification-Old-{old_lbl}_vs_New-{new_lbl}.zip", "application/zip"),
-        ("diff", "leads", f"⚖️ Old vs New Verification Diff Report ({old_lbl} vs {new_lbl}).csv", f"SmartLead-Verification-Diff-{old_lbl}_vs_{new_lbl}.csv", "text/csv"),
-        ("old", "leads", f"📜 Download Old Sheet Leads ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppLeads-{old_lbl}.csv", "text/csv"),
-        ("new", "leads", f"✨ Download New Sheet Leads ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppLeads-{new_lbl}.csv", "text/csv"),
-        ("old", "messages", f"💬 Download Old Sheet Messages ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppMessages-{old_lbl}.csv", "text/csv"),
-        ("new", "messages", f"⚡ Download New Sheet Messages ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppMessages-{new_lbl}.csv", "text/csv"),
+        ("diff", "leads", f"📊 Old vs New Diff Report ({old_lbl} vs {new_lbl}).csv", f"SmartLead-Verification-Diff-{old_lbl}_vs_{new_lbl}.csv", "text/csv"),
+        ("old", "leads", f"📜 Old Sheet Leads ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppLeads-{old_lbl}.csv", "text/csv"),
+        ("new", "leads", f"✨ New Sheet Leads ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppLeads-{new_lbl}.csv", "text/csv"),
+        ("old", "messages", f"💬 Old Sheet Messages ({old_lbl}).csv", f"SmartLead-OLD-WhatsAppMessages-{old_lbl}.csv", "text/csv"),
+        ("new", "messages", f"⚡ New Sheet Messages ({new_lbl}).csv", f"SmartLead-NEW-WhatsAppMessages-{new_lbl}.csv", "text/csv"),
     ]
-
-    r1_cols = st.columns(2)
-    for idx, (which, kind, label, fname, mime) in enumerate(dl_specs[:2]):
-        try:
-            payload = api_client_mod.get_bytes("/integrations/sheets/verification/download", {"which": which, "kind": kind})
-        except Exception:
-            payload = b""
-        r1_cols[idx].download_button(
-            label=label,
-            data=payload,
-            file_name=fname,
-            mime=mime,
-            key=f"{key_prefix}_dl_{which}_{kind}",
-            disabled=not bool(payload),
-            width="stretch",
-        )
-
-    r2_cols = st.columns(4)
-    for idx, (which, kind, label, fname, mime) in enumerate(dl_specs[2:]):
-        try:
-            payload = api_client_mod.get_bytes("/integrations/sheets/verification/download", {"which": which, "kind": kind})
-        except Exception:
-            payload = b""
-        r2_cols[idx].download_button(
-            label=label,
-            data=payload,
-            file_name=fname,
-            mime=mime,
-            key=f"{key_prefix}_dl_{which}_{kind}",
-            disabled=not bool(payload),
-            width="stretch",
-        )
+    _render_dl_row(api_client_mod, dl_specs[:2], key_prefix=f"{key_prefix}_r1")
+    _render_dl_row(api_client_mod, dl_specs[2:], key_prefix=f"{key_prefix}_r2")
 
     tab_diff, tab_old, tab_new, tab_hist = st.tabs(
         [

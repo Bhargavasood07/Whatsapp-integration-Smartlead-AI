@@ -318,11 +318,20 @@ def test_daily_sheet_verification_rollover_diff_and_downloads(tmp_path, monkeypa
             names = zf.namelist()
             assert any(n.startswith("old_sheet/WhatsAppLeads_") for n in names)
             assert any(n.startswith("new_sheet/WhatsAppLeads_") for n in names)
+            assert any(n.startswith("old_sheet/OldSheet_") and n.endswith(".xlsx") for n in names)
+            assert any(n.startswith("new_sheet/NewSheet_") and n.endswith(".xlsx") for n in names)
+            assert any(n.startswith("verification/Verification_Comparison_") and n.endswith(".xlsx") for n in names)
             assert "verification/Old_vs_New_Verification_Report.csv" in names
             assert "verification/verification_manifest.json" in names
             manifest = json.loads(zf.read("verification/verification_manifest.json").decode("utf-8"))
             assert manifest["verification_status"] == "VERIFIED"
             assert manifest["summary"]["added_count"] >= 1
+
+        for which_x in ("old_xlsx", "new_xlsx", "comparison_xlsx"):
+            rx = client.get(f"/integrations/sheets/verification/download?which={which_x}", headers=headers)
+            assert rx.status_code == 200
+            assert "spreadsheetml.sheet" in rx.headers["content-type"]
+            assert rx.content[:2] == b"PK"
 
 
 def test_openwa_and_google_sheets_n8n_workflows_valid():

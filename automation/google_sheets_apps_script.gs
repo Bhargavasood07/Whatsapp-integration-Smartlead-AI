@@ -49,11 +49,13 @@ function _writeMatrix(sh, headers, rows, headerColor) {
   const matrix = [headers || []].concat(rows || []);
   sh.clearContents();
   if (matrix.length > 0 && headers && headers.length > 0) {
-    sh.getRange(1, 1, matrix.length, needCols).setValues(
+    const rng = sh.getRange(1, 1, matrix.length, needCols);
+    rng.setNumberFormat("@");
+    rng.setValues(
       matrix.map((r) => {
         const padded = r.slice(0, needCols);
         while (padded.length < needCols) padded.push("");
-        return padded;
+        return padded.map((v) => String(v === null || v === undefined ? "" : v));
       })
     );
     sh.setFrozenRows(1);
@@ -247,10 +249,37 @@ function openLiveRefreshSidebar() {
   SpreadsheetApp.getUi().showSidebar(html);
 }
 
+function openVerificationDownloadsDialog() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const base = "https://docs.google.com/spreadsheets/d/" + ss.getId() + "/export";
+  const newSh = ss.getSheetByName(CONFIG.LEADS_SHEET_NAME);
+  const oldSh = ss.getSheetByName(CONFIG.OLD_LEADS_SHEET_NAME);
+  const verSh = ss.getSheetByName(CONFIG.VERIFICATION_SHEET_NAME);
+  const newGid = newSh ? newSh.getSheetId() : 0;
+  const oldGid = oldSh ? oldSh.getSheetId() : newGid;
+  const verGid = verSh ? verSh.getSheetId() : newGid;
+  const linkBtn = (label, url, bg) =>
+    '<a target="_blank" href="' + url + '" style="display:block;margin:8px 0;padding:10px 12px;background:' +
+    bg + ';color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;text-align:center;">' + label + '</a>';
+
+  const html = HtmlService.createHtmlOutput(
+    '<div style="font-family:Arial,sans-serif;padding:14px;color:#0f172a;">' +
+    '<h3 style="margin-top:0;">📅 Download Old & New Sheets for Verification</h3>' +
+    '<p style="font-size:12px;color:#475569;">Direct exports from this live spreadsheet for daily audit & reconciliation:</p>' +
+    linkBtn("✨ Download New Sheet (Today CSV)", base + "?format=csv&gid=" + newGid, "#065f46") +
+    linkBtn("📜 Download Old Sheet Snapshot (CSV)", base + "?format=csv&gid=" + oldGid, "#475569") +
+    linkBtn("🗓️ Download Verification History (CSV)", base + "?format=csv&gid=" + verGid, "#1e3a8a") +
+    linkBtn("📦 Download Full Workbook (New + Old + Diff .xlsx)", base + "?format=xlsx", "#0f172a") +
+    '</div>'
+  ).setWidth(400).setHeight(320);
+  SpreadsheetApp.getUi().showModalDialog(html, "Daily Verification Downloads");
+}
+
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("SmartLead 30s Sync")
     .addItem("⚡ Enable 30s Auto-Refresh Sidebar", "openLiveRefreshSidebar")
+    .addItem("📥 Download Old & New Sheets for Verification", "openVerificationDownloadsDialog")
     .addItem("🔄 Refresh Sheet Now", "refreshFromSmartLead")
     .addItem("📅 Archive Old & Refresh New Sheet", "archiveOldAndRefreshNew")
     .addItem("🕛 Install Daily Midnight Rollover Trigger", "installDailyMidnightTrigger")
