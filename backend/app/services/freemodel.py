@@ -323,54 +323,26 @@ async def execute_inbound_workflow(
         in_cnt = int(counts.get("in_cnt") or 1)
         out_cnt = int(counts.get("out_cnt") or 0)
 
-        # n19 step 3: upsert lead
-        await cur.execute(
-            """
-            INSERT INTO leads (
-                contact_id, source, score, followup_plan, latest_intent, latest_sentiment,
-                keywords, urgency, insight_summary, notes, message_count, inbound_count,
-                outbound_count, last_interaction_at, next_followup_at
-            )
-            VALUES (%s, 'freemodel', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), %s)
-            ON CONFLICT (contact_id) DO UPDATE SET
-                score = CASE
-                    WHEN EXCLUDED.score = 'Hot' THEN 'Hot'
-                    WHEN leads.score = 'Hot' THEN 'Hot'
-                    WHEN EXCLUDED.score = 'Warm' THEN 'Warm'
-                    ELSE leads.score
-                END,
-                followup_plan = CASE
-                    WHEN EXCLUDED.score = 'Hot' OR leads.score = 'Hot' THEN 'Priority Follow-up'
-                    WHEN EXCLUDED.score = 'Warm' OR leads.score = 'Warm' THEN 'Regular Follow-up'
-                    ELSE leads.followup_plan
-                END,
-                latest_intent = EXCLUDED.latest_intent,
-                latest_sentiment = EXCLUDED.latest_sentiment,
-                keywords = EXCLUDED.keywords,
-                urgency = EXCLUDED.urgency,
-                insight_summary = EXCLUDED.insight_summary,
-                notes = COALESCE(NULLIF(leads.notes, ''), EXCLUDED.notes),
-                message_count = EXCLUDED.message_count,
-                inbound_count = EXCLUDED.inbound_count,
-                outbound_count = EXCLUDED.outbound_count,
-                last_interaction_at = NOW(),
-                updated_at = NOW()
-            """,
-            (
-                contact_id,
-                score,
-                plan,
-                intent,
-                sentiment,
-                kws,
-                urgency,
-                summary,
-                summary,
-                total_cnt,
-                in_cnt,
-                out_cnt,
-                next_fu,
-            ),
+        # n19 step 3: upsert lead (pause-safe & multi-order aware)
+        from app.services.order_router import upsert_contact_order_lead
+
+        await upsert_contact_order_lead(
+            conn,
+            contact_id=contact_id,
+            source="freemodel",
+            score=score,
+            followup_plan=plan,
+            latest_intent=intent,
+            latest_sentiment=sentiment,
+            keywords=kws,
+            urgency=urgency,
+            insight_summary=summary,
+            notes=summary,
+            next_followup_at=next_fu,
+            message_count=total_cnt,
+            inbound_count=in_cnt,
+            outbound_count=out_cnt,
+            preserve_paused_existing=True,
         )
 
         # Text analysis audit record

@@ -408,17 +408,15 @@ async def send_whatsapp_message(payload: SendWhatsAppRequest) -> dict:
                 """,
                 (wamid, str(contact["id"]), payload.message, send_type),
             )
-            await cur.execute(
-                """
-                INSERT INTO leads (contact_id, source, message_count, outbound_count, last_interaction_at)
-                VALUES (%s, 'whatsapp', 1, 1, NOW())
-                ON CONFLICT (contact_id) DO UPDATE SET
-                    message_count = leads.message_count + 1,
-                    outbound_count = leads.outbound_count + 1,
-                    last_interaction_at = NOW(),
-                    updated_at = NOW()
-                """,
-                (str(contact["id"]),),
+            from app.services.order_router import upsert_contact_order_lead
+
+            await upsert_contact_order_lead(
+                conn,
+                contact_id=str(contact["id"]),
+                source="whatsapp",
+                inc_message_count=1,
+                inc_outbound_count=1,
+                preserve_paused_existing=True,
             )
             await cur.execute(
                 """

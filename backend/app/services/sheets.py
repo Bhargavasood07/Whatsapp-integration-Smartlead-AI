@@ -18,6 +18,7 @@ import httpx
 
 from app.config import settings
 from app.services.lead_extractor import extract_lead_order_fields
+from app.services.order_router import build_order_label, pick_order_target, upsert_contact_order_lead
 from app.services.scoring import followup_plan_for
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ SHEET_LEAD_HEADERS: tuple[str, ...] = (
     "Summary / Notes",
     "Last Message",
     "Updated At",
+    "Order List",
 )
 
 SHEET_MESSAGE_HEADERS: tuple[str, ...] = (
@@ -217,6 +219,12 @@ def format_lead_row(lead: dict[str, Any]) -> list[str]:
         notes_or_summary,
         _clean_text(lead.get("last_message_body") or lead.get("last_message") or lead.get("Last Message"))[:500],
         _format_ts(lead.get("updated_at") or lead.get("last_interaction_at") or lead.get("Updated At")),
+        _clean_text(lead.get("order_label") or lead.get("Order List"))
+        or build_order_label(
+            int(lead.get("order_number") or 1),
+            service_needed,
+            _clean_text(lead.get("quantity") or lead.get("order_quantity") or lead.get("Order Quantity")),
+        ),
     ]
 
 
@@ -437,15 +445,8 @@ async def fast_inline_ingest_message(
     summary = f"{score} lead ({service_needed}) analyzed in real time."
 
     async with conn.cursor() as cur:
-        await cur.execute("SELECT score FROM leads WHERE contact_id = %s", (contact_id,))
+        await cur.execute("SELECT score FROM leads WHERE contact_id = %s ORDER BY COALESCE(order_number, 1) DESC LIMIT 1", (contact_id,))
         prev_lead = await cur.fetchone()
-        if prev_lead:
-            rank = {"Cold": 0, "Warm": 1, "Hot": 2}
-            prev_score = str(prev_lead.get("score") or "Cold")
-            if rank.get(prev_score, 0) > rank.get(score, 0):
-                score = prev_score
-                plan = followup_plan_for(score)
-
         await cur.execute(
             "SELECT COUNT(*) AS total_cnt, "
             "SUM(CASE WHEN direction='inbound' THEN 1 ELSE 0 END) AS in_cnt, "
@@ -458,67 +459,33 @@ async def fast_inline_ingest_message(
         in_cnt = int(cnts.get("in_cnt") or (1 if direction == "inbound" else 0))
         out_cnt = int(cnts.get("out_cnt") or (1 if direction == "outbound" else 0))
 
-        await cur.execute(
-            """
-            INSERT INTO leads (
-                contact_id, source, score, followup_plan,
-                product_interest, service_needed, client_name, sender_name,
-                quantity, order_size, rate, quality, target_date, delivery_through,
-                latest_intent, latest_sentiment, urgency, insight_summary,
-                message_count, inbound_count, outbound_count, last_interaction_at
-            )
-            VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (contact_id) DO UPDATE SET
-                score = CASE
-                    WHEN leads.score = 'Hot' OR EXCLUDED.score = 'Hot' THEN 'Hot'
-                    WHEN leads.score = 'Warm' OR EXCLUDED.score = 'Warm' THEN 'Warm'
-                    ELSE EXCLUDED.score
-                END,
-                followup_plan = EXCLUDED.followup_plan,
-                product_interest = COALESCE(NULLIF(EXCLUDED.service_needed, 'General WhatsApp Inquiry'), leads.product_interest, EXCLUDED.product_interest),
-                service_needed = COALESCE(NULLIF(EXCLUDED.service_needed, 'General WhatsApp Inquiry'), leads.service_needed, EXCLUDED.service_needed),
-                client_name = COALESCE(EXCLUDED.client_name, leads.client_name),
-                sender_name = COALESCE(EXCLUDED.sender_name, leads.sender_name),
-                quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
-                order_size = COALESCE(EXCLUDED.order_size, leads.order_size),
-                rate = COALESCE(EXCLUDED.rate, leads.rate),
-                quality = COALESCE(EXCLUDED.quality, leads.quality),
-                target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
-                delivery_through = COALESCE(EXCLUDED.delivery_through, leads.delivery_through),
-                latest_intent = EXCLUDED.latest_intent,
-                latest_sentiment = EXCLUDED.latest_sentiment,
-                urgency = EXCLUDED.urgency,
-                insight_summary = EXCLUDED.insight_summary,
-                message_count = EXCLUDED.message_count,
-                inbound_count = EXCLUDED.inbound_count,
-                outbound_count = EXCLUDED.outbound_count,
-                last_interaction_at = EXCLUDED.last_interaction_at,
-                updated_at = NOW()
-            """,
-            (
-                contact_id,
-                score,
-                plan,
-                service_needed,
-                service_needed,
-                client_name,
-                sender_name,
-                extracted["order_quantity"],
-                extracted["order_size"],
-                extracted["rate"],
-                extracted["quality"],
-                extracted["time_due"],
-                extracted["delivery_through"],
-                intent,
-                sentiment,
-                extracted["urgency"],
-                summary,
-                total_cnt,
-                in_cnt,
-                out_cnt,
-                ts_val,
-            ),
-        )
+    await upsert_contact_order_lead(
+        conn,
+        contact_id=contact_id,
+        source="whatsapp",
+        score=score,
+        followup_plan=plan,
+        product_interest=service_needed,
+        service_needed=service_needed,
+        client_name=client_name,
+        sender_name=sender_name,
+        quantity=extracted["order_quantity"],
+        order_size=extracted["order_size"],
+        rate=extracted["rate"],
+        quality=extracted["quality"],
+        target_date=extracted["time_due"],
+        delivery_through=extracted["delivery_through"],
+        latest_intent=intent,
+        latest_sentiment=sentiment,
+        urgency=extracted["urgency"],
+        insight_summary=summary,
+        message_text=clean_body,
+        message_count=total_cnt,
+        inbound_count=in_cnt,
+        outbound_count=out_cnt,
+        last_interaction_at=ts_val,
+        preserve_paused_existing=True,
+    )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     await record_analysis_metrics(
@@ -566,7 +533,9 @@ async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], 
         await cur.execute(
             """
             SELECT
-                l.id, l.contact_id, c.phone, c.name, l.source, l.score, l.stage,
+                l.id, l.contact_id, c.phone, c.name, c.bot_paused_until,
+                COALESCE(l.order_number, 1) AS order_number, l.order_key, l.order_label,
+                l.source, l.score, l.stage,
                 l.client_name, l.sender_name, l.product_interest, l.service_needed,
                 l.quantity, l.order_size, l.rate, l.quality, l.target_date,
                 l.delivery_through, l.latest_intent, l.latest_sentiment, l.urgency,
@@ -581,7 +550,8 @@ async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], 
             JOIN contacts c ON c.id = l.contact_id
             ORDER BY
                 CASE l.score WHEN 'Hot' THEN 1 WHEN 'Warm' THEN 2 ELSE 3 END,
-                COALESCE(l.last_interaction_at, l.updated_at) DESC
+                COALESCE(l.last_interaction_at, l.updated_at) DESC,
+                COALESCE(l.order_number, 1) DESC
             LIMIT 1000
             """
         )
@@ -598,7 +568,12 @@ async def fetch_db_leads_and_messages(conn: Any) -> tuple[list[dict[str, str]], 
                 CASE WHEN l.last_synced_at IS NOT NULL THEN 'Synced to Google Sheet' ELSE 'Stored in DB' END AS sheet_sync_status
             FROM messages m
             JOIN contacts c ON c.id = m.contact_id
-            LEFT JOIN leads l ON l.contact_id = c.id
+            LEFT JOIN leads l ON l.id = (
+                SELECT l2.id FROM leads l2
+                WHERE l2.contact_id = c.id
+                ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
+                LIMIT 1
+            )
             ORDER BY m.sent_at DESC
             LIMIT 1000
             """
@@ -653,13 +628,31 @@ async def apply_sheet_edits_to_db(
                     SELECT l.*, c.phone, c.name AS contact_name
                     FROM leads l JOIN contacts c ON c.id = l.contact_id
                     WHERE c.phone = %s
+                    ORDER BY COALESCE(l.order_number, 1) DESC
                     """,
                     (phone,),
                 )
-                db_lead = await cur.fetchone()
+                phone_rows = await cur.fetchall()
+                if phone_rows:
+                    svc_cand = _clean_text(row.get("Service Needed"))
+                    qty_cand = _clean_text(row.get("Order Quantity"))
+                    action, matched, _next_num = pick_order_target(
+                        phone_rows,
+                        {
+                            "service_needed": svc_cand,
+                            "product_interest": svc_cand,
+                            "order_quantity": qty_cand,
+                            "quantity": qty_cand,
+                            "rate": _clean_text(row.get("Rate")),
+                            "quality": _clean_text(row.get("Quality")),
+                            "time_due": _clean_text(row.get("Time Due")),
+                        },
+                        message_text=f"{svc_cand} {qty_cand}",
+                    )
+                    db_lead = matched if (action == "update_existing" and matched) else None
 
         if not db_lead and phone:
-            # New lead manually typed into Google Sheet!
+            # New lead or distinct order row manually typed into Google Sheet
             from app.workers.history_import import _upsert_contact
 
             name_val = _clean_text(row.get("Client Name")) or _clean_text(row.get("Sender Name")) or None
@@ -670,42 +663,29 @@ async def apply_sheet_edits_to_db(
             stage_val = _clean_text(row.get("Stage"))
             if stage_val not in _VALID_STAGES:
                 stage_val = "Interested"
-            fu_val = _clean_text(row.get("Follow-up Status")).lower()
-            if fu_val not in _VALID_FOLLOWUPS:
-                fu_val = "pending"
-            plan = followup_plan_for(score_val)
             svc_val = _clean_text(row.get("Service Needed")) or "Google Sheet Entry"
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO leads (
-                        contact_id, source, score, stage, followup_status, followup_plan,
-                        client_name, sender_name, quantity, rate, quality, target_date,
-                        order_size, service_needed, product_interest, delivery_through,
-                        notes, last_synced_at
-                    )
-                    VALUES (%s, 'google_sheet', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (contact_id) DO NOTHING
-                    """,
-                    (
-                        cid,
-                        score_val,
-                        stage_val,
-                        fu_val,
-                        plan,
-                        _clean_text(row.get("Client Name")) or name_val,
-                        _clean_text(row.get("Sender Name")) or name_val,
-                        _clean_text(row.get("Order Quantity")) or None,
-                        _clean_text(row.get("Rate")) or None,
-                        _clean_text(row.get("Quality")) or None,
-                        _clean_text(row.get("Time Due")) or None,
-                        _clean_text(row.get("Size of Order")) or None,
-                        svc_val,
-                        svc_val,
-                        _clean_text(row.get("Delivery Through")) or None,
-                        _clean_text(row.get("Summary / Notes")) or None,
-                    ),
-                )
+            await upsert_contact_order_lead(
+                conn,
+                contact_id=cid,
+                source="google_sheet",
+                score=score_val,
+                stage=stage_val,
+                followup_plan=followup_plan_for(score_val),
+                product_interest=svc_val,
+                service_needed=svc_val,
+                client_name=_clean_text(row.get("Client Name")) or name_val,
+                sender_name=_clean_text(row.get("Sender Name")) or name_val,
+                quantity=_clean_text(row.get("Order Quantity")) or None,
+                order_size=_clean_text(row.get("Size of Order")) or None,
+                rate=_clean_text(row.get("Rate")) or None,
+                quality=_clean_text(row.get("Quality")) or None,
+                target_date=_clean_text(row.get("Time Due")) or None,
+                delivery_through=_clean_text(row.get("Delivery Through")) or None,
+                notes=_clean_text(row.get("Summary / Notes")) or None,
+                message_text=f"another order {svc_val} {_clean_text(row.get('Order Quantity'))}",
+                preserve_paused_existing=False,
+                mark_synced=True,
+            )
             applied += 1
             continue
 
@@ -713,7 +693,7 @@ async def apply_sheet_edits_to_db(
             continue
 
         db_key = _normalize_phone_key(str(db_lead.get("phone") or "")) or str(db_lead["id"])
-        prev = baseline.get(db_key) or baseline.get(str(db_lead["id"])) or {}
+        prev = baseline.get(str(db_lead["id"])) or baseline.get(db_key) or {}
         updates: dict[str, Any] = {}
 
         for sheet_col, (db_col, kind) in _EDITABLE_SHEET_TO_DB.items():
@@ -1083,7 +1063,7 @@ async def sync_google_sheet_bidirectional(
                 logger.warning("Google Sheet push failed (%s): %s", transport, push_error)
 
         new_baseline = {
-            (_normalize_phone_key(r.get("Phone Number", "")) or r.get("Lead ID", "")): {
+            (r.get("Lead ID") or _normalize_phone_key(r.get("Phone Number", ""))): {
                 col: r.get(col, "") for col in _EDITABLE_SHEET_TO_DB
             }
             for r in lead_dicts

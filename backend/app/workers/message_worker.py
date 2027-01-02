@@ -381,19 +381,31 @@ async def _handle_inbound(conn: Any, raw_event: dict[str, Any]) -> None:
         await _enqueue_analysis(conn, contact_id)
         return
 
-    async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            INSERT INTO leads (contact_id, source, message_count, inbound_count, last_interaction_at)
-            VALUES (%s, 'whatsapp', 1, 1, %s)
-            ON CONFLICT (contact_id) DO UPDATE SET
-                message_count = leads.message_count + 1,
-                inbound_count = leads.inbound_count + 1,
-                last_interaction_at = GREATEST(COALESCE(leads.last_interaction_at, %s), %s),
-                updated_at = NOW()
-            """,
-            (contact_id, sent_at, sent_at, sent_at),
-        )
+    from app.services.order_router import upsert_contact_order_lead
+
+    extracted = extract_lead_order_fields(body, sender_name=name or None)
+    await upsert_contact_order_lead(
+        conn,
+        contact_id=contact_id,
+        source="whatsapp",
+        score=extracted["score"],
+        product_interest=extracted["service_needed"],
+        service_needed=extracted["service_needed"],
+        client_name=extracted["client_name"],
+        sender_name=extracted["sender_name"],
+        quantity=extracted["order_quantity"],
+        order_size=extracted["order_size"],
+        rate=extracted["rate"],
+        quality=extracted["quality"],
+        target_date=extracted["time_due"],
+        delivery_through=extracted["delivery_through"],
+        urgency=extracted["urgency"],
+        message_text=body,
+        inc_message_count=1,
+        inc_inbound_count=1,
+        last_interaction_at=sent_at,
+        preserve_paused_existing=True,
+    )
 
     if opted_out_now or contact["opted_out"]:
         logger.info("Skipping AI reply for opted-out contact.")
@@ -584,99 +596,32 @@ async def _process_generate_reply(conn: Any, payload: dict[str, Any]) -> None:
             ),
         )
 
-        # Update lead classification, engagement, keywords & follow-up plan
-        if pool.dialect == "sqlite":
-            await cur.execute("SELECT keywords FROM leads WHERE contact_id = %s", (contact_id,))
-            existing_lead = await cur.fetchone()
-            merged_kws = list(
-                dict.fromkeys(((existing_lead or {}).get("keywords") or []) + (analysis.keywords or []))
-            )[:12]
-            await cur.execute(
-                """
-                INSERT INTO leads (
-                    contact_id, source, score, product_interest, quantity, target_date,
-                    latest_intent, latest_sentiment, keywords, next_followup_at, followup_plan
-                )
-                VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (contact_id) DO UPDATE SET
-                    score = CASE
-                        WHEN EXCLUDED.score = 'Hot' THEN 'Hot'
-                        WHEN leads.score = 'Hot' THEN 'Hot'
-                        WHEN EXCLUDED.score = 'Warm' THEN 'Warm'
-                        ELSE leads.score
-                    END,
-                    followup_plan = CASE
-                        WHEN EXCLUDED.score = 'Hot' OR leads.score = 'Hot' THEN 'Priority Follow-up'
-                        WHEN EXCLUDED.score = 'Warm' OR leads.score = 'Warm' THEN 'Regular Follow-up'
-                        ELSE 'Long-Term Nurturing'
-                    END,
-                    product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
-                    quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
-                    target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
-                    latest_intent = EXCLUDED.latest_intent,
-                    latest_sentiment = EXCLUDED.latest_sentiment,
-                    keywords = %s,
-                    next_followup_at = COALESCE(MIN(leads.next_followup_at, EXCLUDED.next_followup_at), EXCLUDED.next_followup_at),
-                    updated_at = NOW()
-                """,
-                (
-                    contact_id,
-                    score,
-                    analysis.lead_details.product_interest,
-                    analysis.lead_details.quantity,
-                    analysis.lead_details.target_date,
-                    analysis.intent,
-                    analysis.sentiment,
-                    analysis.keywords,
-                    next_followup_at,
-                    plan,
-                    merged_kws,
-                ),
-            )
-        else:
-            await cur.execute(
-                """
-                INSERT INTO leads (
-                    contact_id, source, score, product_interest, quantity, target_date,
-                    latest_intent, latest_sentiment, keywords, next_followup_at, followup_plan
-                )
-                VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (contact_id) DO UPDATE SET
-                    score = CASE
-                        WHEN EXCLUDED.score = 'Hot' THEN 'Hot'
-                        WHEN leads.score = 'Hot' THEN 'Hot'
-                        WHEN EXCLUDED.score = 'Warm' THEN 'Warm'
-                        ELSE leads.score
-                    END,
-                    followup_plan = CASE
-                        WHEN EXCLUDED.score = 'Hot' OR leads.score = 'Hot' THEN 'Priority Follow-up'
-                        WHEN EXCLUDED.score = 'Warm' OR leads.score = 'Warm' THEN 'Regular Follow-up'
-                        ELSE 'Long-Term Nurturing'
-                    END,
-                    product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
-                    quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
-                    target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
-                    latest_intent = EXCLUDED.latest_intent,
-                    latest_sentiment = EXCLUDED.latest_sentiment,
-                    keywords = (
-                        SELECT ARRAY(SELECT DISTINCT k FROM unnest(leads.keywords || EXCLUDED.keywords) AS k LIMIT 12)
-                    ),
-                    next_followup_at = LEAST(COALESCE(leads.next_followup_at, EXCLUDED.next_followup_at), EXCLUDED.next_followup_at),
-                    updated_at = NOW()
-                """,
-                (
-                    contact_id,
-                    score,
-                    analysis.lead_details.product_interest,
-                    analysis.lead_details.quantity,
-                    analysis.lead_details.target_date,
-                    analysis.intent,
-                    analysis.sentiment,
-                    analysis.keywords,
-                    next_followup_at,
-                    plan,
-                ),
-            )
+        # Update lead classification, engagement, keywords & follow-up plan (pause-safe & multi-order)
+        from app.services.order_router import upsert_contact_order_lead
+
+        await upsert_contact_order_lead(
+            conn,
+            contact_id=contact_id,
+            source="whatsapp",
+            score=score,
+            followup_plan=plan,
+            product_interest=analysis.lead_details.product_interest,
+            service_needed=analysis.lead_details.service_needed or analysis.lead_details.product_interest,
+            client_name=analysis.lead_details.client_name,
+            sender_name=analysis.lead_details.sender_name or contact.get("name"),
+            quantity=analysis.lead_details.quantity,
+            order_size=analysis.lead_details.order_size,
+            rate=analysis.lead_details.rate,
+            quality=analysis.lead_details.quality,
+            target_date=analysis.lead_details.target_date,
+            delivery_through=analysis.lead_details.delivery_through,
+            latest_intent=analysis.intent,
+            latest_sentiment=analysis.sentiment,
+            keywords=analysis.keywords,
+            next_followup_at=next_followup_at,
+            message_text=body,
+            preserve_paused_existing=True,
+        )
 
     _, observe_only, auto_send = await get_runtime_mode(conn)
 
@@ -836,125 +781,95 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
     if not customer:
         return  # owner-only messages are not a lead
 
+    latest_customer_msg = customer[-1]
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT phone, name, bot_paused_until FROM contacts WHERE id = %s", (contact_id,))
+        contact_row = await cur.fetchone() or {}
+        await cur.execute("SELECT score FROM leads WHERE contact_id = %s ORDER BY COALESCE(order_number, 1) DESC LIMIT 1", (contact_id,))
+        before = await cur.fetchone()
+
+    paused_now = is_chat_paused(contact_row.get("bot_paused_until"))
+    sender_name = str(contact_row.get("name") or "").strip() or None
+    latest_fields = extract_lead_order_fields(latest_customer_msg, sender_name=sender_name)
+
     if settings.gemini_api_key:
-        analysis = await gemini_service.classify_thread(thread)
+        analysis = await gemini_service.classify_thread(thread[-4:])
     elif settings.local_demo_mode:
-        analysis = _demo_marketing_analysis("\n".join(m["body"] for m in thread[-4:]))
+        analysis = _demo_marketing_analysis(latest_customer_msg if len(customer) > 1 else "\n".join(customer[-4:]))
     else:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
     if not analysis.is_marketing:
+        if paused_now:
+            # Paused non-marketing continuation still updates engagement counters cleanly without overwriting lead data
+            from app.services.order_router import upsert_contact_order_lead
+
+            await upsert_contact_order_lead(
+                conn,
+                contact_id=contact_id,
+                message_text="",
+                preserve_paused_existing=True,
+            )
         logger.info("Thread is not marketing; lead left unchanged.")
         return
 
-    score, next_followup_at = compute_marketing_score(analysis, "\n".join(customer[-3:]))
+    score, next_followup_at = compute_marketing_score(analysis, latest_customer_msg)
+    if latest_fields["score"] == "Hot":
+        score = "Hot"
+        next_followup_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+    elif latest_fields["score"] == "Warm" and score == "Cold":
+        score = "Warm"
     plan = followup_plan_for(score)
 
-    combined_customer_text = "\n".join(customer[-4:])
+    from app.services.order_router import _is_generic_service, upsert_contact_order_lead
+
+    latest_has_specific_svc = not _is_generic_service(latest_fields.get("service_needed"))
+    client_name = (
+        latest_fields.get("client_name")
+        if latest_has_specific_svc and latest_fields.get("client_name")
+        else (analysis.client_name or latest_fields.get("client_name") or sender_name)
+    )
+    service_needed = (
+        latest_fields.get("service_needed")
+        if latest_has_specific_svc
+        else (analysis.service_needed or analysis.product_interest or latest_fields.get("service_needed"))
+    )
+    quantity_val = latest_fields.get("order_quantity") or analysis.quantity
+    order_size_val = latest_fields.get("order_size") or analysis.order_size
+    rate_val = latest_fields.get("rate") or analysis.rate
+    quality_val = latest_fields.get("quality") or analysis.quality
+    target_date_val = latest_fields.get("time_due") or analysis.target_date
+    delivery_val = latest_fields.get("delivery_through") or analysis.delivery_through
+    resolved_sender = str(analysis.sender_name or sender_name or "").strip() or None
+
+    route_res = await upsert_contact_order_lead(
+        conn,
+        contact_id=contact_id,
+        source="whatsapp",
+        score=score,
+        followup_plan=plan,
+        product_interest=service_needed or analysis.product_interest,
+        service_needed=service_needed,
+        client_name=client_name,
+        sender_name=resolved_sender,
+        quantity=quantity_val,
+        order_size=order_size_val,
+        rate=rate_val,
+        quality=quality_val,
+        target_date=target_date_val,
+        delivery_through=delivery_val,
+        latest_intent=analysis.intent,
+        latest_sentiment=analysis.sentiment,
+        keywords=analysis.keywords,
+        urgency=analysis.urgency,
+        insight_summary=analysis.summary,
+        next_followup_at=next_followup_at,
+        message_text=latest_customer_msg,
+        preserve_paused_existing=True,
+    )
+
+    previous = before["score"] if before else None
     async with conn.cursor() as cur:
-        await cur.execute("SELECT phone, name FROM contacts WHERE id = %s", (contact_id,))
-        contact_row = await cur.fetchone() or {}
-        await cur.execute("SELECT score FROM leads WHERE contact_id = %s", (contact_id,))
-        before = await cur.fetchone()
-
-    sender_name = str(analysis.sender_name or contact_row.get("name") or "").strip() or None
-    fallback_fields = extract_lead_order_fields(combined_customer_text, sender_name=sender_name)
-    client_name = analysis.client_name or fallback_fields.get("client_name") or sender_name
-    service_needed = analysis.service_needed or analysis.product_interest or fallback_fields.get("service_needed")
-    quantity_val = analysis.quantity or fallback_fields.get("order_quantity")
-    order_size_val = analysis.order_size or fallback_fields.get("order_size")
-    rate_val = analysis.rate or fallback_fields.get("rate")
-    quality_val = analysis.quality or fallback_fields.get("quality")
-    target_date_val = analysis.target_date or fallback_fields.get("time_due")
-    delivery_val = analysis.delivery_through or fallback_fields.get("delivery_through")
-
-    async with conn.cursor() as cur:
-
-        rank = {"Cold": 0, "Warm": 1, "Hot": 2}
-        previous = before["score"] if before else None
-        if previous and rank[previous] > rank[score]:
-            score = previous
-            plan = followup_plan_for(score)
-
-        await cur.execute(
-            """
-            SELECT
-                COUNT(*) AS total_cnt,
-                SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END) AS in_cnt,
-                SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END) AS out_cnt,
-                MAX(sent_at) AS last_at
-            FROM messages
-            WHERE contact_id = %s
-            """,
-            (contact_id,),
-        )
-        counts = await cur.fetchone() or {}
-        total_cnt = int(counts.get("total_cnt") or 0)
-        in_cnt = int(counts.get("in_cnt") or 0)
-        out_cnt = int(counts.get("out_cnt") or 0)
-        last_at = counts.get("last_at") or datetime.now(timezone.utc)
-
-        await cur.execute(
-            """
-            INSERT INTO leads (
-                contact_id, source, score, followup_plan, product_interest, service_needed,
-                client_name, sender_name, quantity, order_size, rate, quality,
-                target_date, delivery_through, latest_intent, latest_sentiment, keywords,
-                urgency, insight_summary, next_followup_at,
-                message_count, inbound_count, outbound_count, last_interaction_at
-            )
-            VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (contact_id) DO UPDATE SET
-                score = EXCLUDED.score,
-                followup_plan = EXCLUDED.followup_plan,
-                product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
-                service_needed = COALESCE(EXCLUDED.service_needed, leads.service_needed),
-                client_name = COALESCE(EXCLUDED.client_name, leads.client_name),
-                sender_name = COALESCE(EXCLUDED.sender_name, leads.sender_name),
-                quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
-                order_size = COALESCE(EXCLUDED.order_size, leads.order_size),
-                rate = COALESCE(EXCLUDED.rate, leads.rate),
-                quality = COALESCE(EXCLUDED.quality, leads.quality),
-                target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
-                delivery_through = COALESCE(EXCLUDED.delivery_through, leads.delivery_through),
-                latest_intent = EXCLUDED.latest_intent,
-                latest_sentiment = EXCLUDED.latest_sentiment,
-                keywords = EXCLUDED.keywords,
-                urgency = EXCLUDED.urgency,
-                insight_summary = EXCLUDED.insight_summary,
-                next_followup_at = EXCLUDED.next_followup_at,
-                message_count = EXCLUDED.message_count,
-                inbound_count = EXCLUDED.inbound_count,
-                outbound_count = EXCLUDED.outbound_count,
-                last_interaction_at = EXCLUDED.last_interaction_at,
-                updated_at = NOW()
-            """,
-            (
-                contact_id,
-                score,
-                plan,
-                analysis.product_interest or service_needed,
-                service_needed,
-                client_name,
-                sender_name,
-                quantity_val,
-                order_size_val,
-                rate_val,
-                quality_val,
-                target_date_val,
-                delivery_val,
-                analysis.intent,
-                analysis.sentiment,
-                analysis.keywords,
-                analysis.urgency,
-                analysis.summary,
-                next_followup_at,
-                total_cnt,
-                in_cnt,
-                out_cnt,
-                last_at,
-            ),
-        )
         await cur.execute(
             """
             INSERT INTO text_analyses (
@@ -977,7 +892,7 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
                 analysis.intent,
                 analysis.sentiment,
                 analysis.keywords,
-                analysis.product_interest,
+                analysis.product_interest or service_needed,
                 analysis.summary,
                 analysis.urgency,
                 score,
@@ -986,7 +901,7 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
 
     last_sent = _to_utc_datetime(thread[-1].get("sent_at"))
     recent = bool(last_sent and (datetime.now(timezone.utc) - last_sent) < timedelta(hours=24))
-    if score == "Hot" and previous != "Hot" and recent:
+    if score == "Hot" and (previous != "Hot" or route_res.get("action") == "created_new_order") and recent and not route_res.get("paused_preserved"):
         await notify_n8n(
             "webhook/owner-alert",
             {
@@ -1005,7 +920,7 @@ async def _process_analyze_marketing(conn: Any, payload: dict[str, Any]) -> None
                 phone=str(contact_row.get("phone") or ""),
                 score=score,
                 service_needed=str(service_needed or "Inquiry"),
-                message_preview=combined_customer_text[:120],
+                message_preview=latest_customer_msg[:120],
                 source="worker_marketing",
             )
             await conn.commit()

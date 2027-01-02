@@ -487,73 +487,38 @@ async def ingest_n8n_excel_entry(payload: N8NExcelIngestRequest) -> dict[str, An
                 out_cnt = int(cnt_row.get("out_cnt") or 0)
 
                 stage_val = payload.stage.strip() if payload.stage.strip() in ("Interested", "Negotiating", "Converted", "Lost") else "Interested"
-                await cur.execute(
-                    """
-                    INSERT INTO leads (
-                        contact_id, source, score, stage, followup_plan,
-                        product_interest, service_needed, client_name, sender_name,
-                        quantity, order_size, rate, quality, target_date, delivery_through,
-                        latest_intent, latest_sentiment, keywords, urgency, insight_summary,
-                        notes, message_count, inbound_count, outbound_count,
-                        last_interaction_at, last_synced_at
-                    )
-                    VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (contact_id) DO UPDATE SET
-                        score = CASE
-                            WHEN leads.score = 'Hot' OR EXCLUDED.score = 'Hot' THEN 'Hot'
-                            WHEN leads.score = 'Warm' OR EXCLUDED.score = 'Warm' THEN 'Warm'
-                            ELSE EXCLUDED.score
-                        END,
-                        followup_plan = EXCLUDED.followup_plan,
-                        product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
-                        service_needed = COALESCE(EXCLUDED.service_needed, leads.service_needed),
-                        client_name = COALESCE(EXCLUDED.client_name, leads.client_name),
-                        sender_name = COALESCE(EXCLUDED.sender_name, leads.sender_name),
-                        quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
-                        order_size = COALESCE(EXCLUDED.order_size, leads.order_size),
-                        rate = COALESCE(EXCLUDED.rate, leads.rate),
-                        quality = COALESCE(EXCLUDED.quality, leads.quality),
-                        target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
-                        delivery_through = COALESCE(EXCLUDED.delivery_through, leads.delivery_through),
-                        latest_intent = EXCLUDED.latest_intent,
-                        latest_sentiment = EXCLUDED.latest_sentiment,
-                        keywords = EXCLUDED.keywords,
-                        urgency = EXCLUDED.urgency,
-                        insight_summary = EXCLUDED.insight_summary,
-                        notes = COALESCE(NULLIF(EXCLUDED.notes, ''), leads.notes),
-                        message_count = EXCLUDED.message_count,
-                        inbound_count = EXCLUDED.inbound_count,
-                        outbound_count = EXCLUDED.outbound_count,
-                        last_interaction_at = EXCLUDED.last_interaction_at,
-                        last_synced_at = NOW(),
-                        updated_at = NOW()
-                    """,
-                    (
-                        contact_id,
-                        score,
-                        stage_val,
-                        plan,
-                        service_needed,
-                        service_needed,
-                        client_name,
-                        sender_name,
-                        quantity,
-                        order_size,
-                        rate,
-                        quality,
-                        time_due,
-                        delivery_through,
-                        intent,
-                        sentiment,
-                        payload.keywords or [],
-                        urgency,
-                        summary,
-                        payload.notes.strip() or None,
-                        total_cnt,
-                        in_cnt,
-                        out_cnt,
-                        now_iso,
-                    ),
+                from app.services.order_router import upsert_contact_order_lead
+
+                await upsert_contact_order_lead(
+                    conn,
+                    contact_id=contact_id,
+                    source="whatsapp",
+                    score=score,
+                    stage=stage_val,
+                    followup_plan=plan,
+                    product_interest=service_needed,
+                    service_needed=service_needed,
+                    client_name=client_name,
+                    sender_name=sender_name,
+                    quantity=quantity,
+                    order_size=order_size,
+                    rate=rate,
+                    quality=quality,
+                    target_date=time_due,
+                    delivery_through=delivery_through,
+                    latest_intent=intent,
+                    latest_sentiment=sentiment,
+                    keywords=payload.keywords or [],
+                    urgency=urgency,
+                    insight_summary=summary,
+                    notes=payload.notes.strip() or None,
+                    message_text=payload.message.strip(),
+                    message_count=total_cnt,
+                    inbound_count=in_cnt,
+                    outbound_count=out_cnt,
+                    last_interaction_at=now_iso,
+                    preserve_paused_existing=True,
+                    mark_synced=True,
                 )
             await conn.commit()
 

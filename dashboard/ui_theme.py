@@ -1,5 +1,6 @@
 """Shared visual design system & components for O-Mission Crafting | SmartLead."""
 
+from datetime import datetime, timezone
 import html
 from typing import Any
 
@@ -566,6 +567,21 @@ def render_lead_card(lead: dict[str, Any]) -> None:
         if val and str(val).strip() not in ("", "-")
     )
     specs_block = f'<div class="lead-meta">{specs_html}</div>' if specs_html else ""
+    order_lbl = str(lead.get("order_label") or "").strip() or (
+        f"Order #{int(lead.get('order_number') or 1)}"
+    )
+    paused_raw = lead.get("bot_paused_until")
+    is_paused_card = False
+    if paused_raw:
+        try:
+            pdt = datetime.fromisoformat(str(paused_raw).replace("Z", "+00:00"))
+            if pdt.tzinfo is None:
+                pdt = pdt.replace(tzinfo=timezone.utc)
+            is_paused_card = pdt > datetime.now(timezone.utc)
+        except Exception:
+            is_paused_card = False
+    order_cnt = int(lead.get("contact_order_count") or 1)
+    order_badge_txt = f"📦 {order_lbl}" if order_cnt <= 1 else f"📦 {order_lbl} ({order_cnt} orders)"
     insight_html = "".join(
         f'<div class="lead-meta"><strong>{label}:</strong> {esc(value)}</div>'
         for label, value in (
@@ -577,14 +593,16 @@ def render_lead_card(lead: dict[str, Any]) -> None:
         if value
     )
 
-    badges = " ".join(
-        [
-            score_badge(lead.get("score", "Cold")),
-            stage_badge(lead.get("stage", "Interested")),
-            sentiment_badge(lead.get("latest_sentiment")),
-            status_badge(lead.get("followup_status")),
-        ]
-    )
+    badge_items = [
+        f'<span class="badge b-brand">{esc(order_badge_txt)}</span>',
+        score_badge(lead.get("score", "Cold")),
+        stage_badge(lead.get("stage", "Interested")),
+        sentiment_badge(lead.get("latest_sentiment")),
+        status_badge(lead.get("followup_status")),
+    ]
+    if is_paused_card:
+        badge_items.append('<span class="badge b-warm">⏸️ Chat Paused · Existing Data</span>')
+    badges = " ".join(badge_items)
 
     st.markdown(
         clean_html(

@@ -164,6 +164,7 @@ def _render_live_sheets_and_leads() -> list[dict]:
                     "quantity",
                     "target_date",
                     "order_size",
+                    "order_label",
                 )
             )
             or any(q in kw.lower() for kw in (l.get("keywords") or []))
@@ -186,6 +187,7 @@ def _render_live_sheets_and_leads() -> list[dict]:
         df = pd.DataFrame(
             [
                 {
+                    "Order List": l.get("order_label") or f"Order #{l.get('order_number') or 1}",
                     "Classification": l.get("score"),
                     "Client Name": l.get("client_name") or l.get("name") or "-",
                     "Sender Name": l.get("sender_name") or l.get("name") or "-",
@@ -246,9 +248,10 @@ if leads:
     st.subheader("Update Lead Classification, Order Attributes & Google Sheet Record")
     lead_by_id = {l["id"]: l for l in leads}
     chosen_id = st.selectbox(
-        "Select lead to edit",
+        "Select order / lead row to edit",
         list(lead_by_id.keys()),
         format_func=lambda lid: (
+            f"{lead_by_id[lid].get('order_label') or 'Order #1'} · "
             f"{lead_by_id[lid].get('client_name') or lead_by_id[lid].get('name') or lead_by_id[lid]['phone']} "
             f"· {lead_by_id[lid]['phone']} ({lead_by_id[lid]['score']} · {lead_by_id[lid]['stage']})"
         ),

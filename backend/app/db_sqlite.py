@@ -56,7 +56,10 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE TABLE IF NOT EXISTS leads (
     id                  TEXT PRIMARY KEY DEFAULT {_UUID_DEFAULT},
-    contact_id          TEXT NOT NULL UNIQUE REFERENCES contacts (id) ON DELETE CASCADE,
+    contact_id          TEXT NOT NULL REFERENCES contacts (id) ON DELETE CASCADE,
+    order_number        INTEGER NOT NULL DEFAULT 1,
+    order_key           TEXT NOT NULL DEFAULT 'order-1',
+    order_label         TEXT,
     source              TEXT NOT NULL DEFAULT 'whatsapp',
     score               TEXT NOT NULL DEFAULT 'Cold' CHECK (score IN ('Hot', 'Warm', 'Cold')),
     stage               TEXT NOT NULL DEFAULT 'Interested' CHECK (stage IN ('Interested', 'Negotiating', 'Converted', 'Lost')),
@@ -85,7 +88,8 @@ CREATE TABLE IF NOT EXISTS leads (
     next_followup_at    TEXT,
     last_synced_at      TEXT,
     created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (contact_id, order_number)
 );
 
 CREATE TABLE IF NOT EXISTS drafts (
@@ -520,7 +524,7 @@ def _seed_sqlite_if_empty(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
-    """Safely upgrade pre-existing smartlead_local.db files with new columns."""
+    """Safely upgrade pre-existing smartlead_local.db files with new columns & multi-order leads."""
     lead_cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
     ta_cols = {row[1] for row in conn.execute("PRAGMA table_info(text_analyses)").fetchall()}
     msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
@@ -536,9 +540,99 @@ def _ensure_sqlite_migrations(conn: sqlite3.Connection) -> None:
         "order_size",
         "service_needed",
         "delivery_through",
+        "order_key",
+        "order_label",
     ):
         if col not in lead_cols:
             conn.execute(f"ALTER TABLE leads ADD COLUMN {col} TEXT")
+    if "order_number" not in lead_cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN order_number INTEGER NOT NULL DEFAULT 1")
+
+    # Upgrade legacy single-lead-per-contact UNIQUE(contact_id) constraint to UNIQUE(contact_id, order_number)
+    ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='leads'").fetchone()
+    ddl_norm = re.sub(r"\s+", " ", str((ddl_row[0] if ddl_row else "") or "").lower())
+    if "unique (contact_id, order_number)" not in ddl_norm and "unique(contact_id, order_number)" not in ddl_norm:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute(
+                f"""
+                CREATE TABLE leads_v2 (
+                    id                  TEXT PRIMARY KEY DEFAULT {_UUID_DEFAULT},
+                    contact_id          TEXT NOT NULL REFERENCES contacts (id) ON DELETE CASCADE,
+                    order_number        INTEGER NOT NULL DEFAULT 1,
+                    order_key           TEXT NOT NULL DEFAULT 'order-1',
+                    order_label         TEXT,
+                    source              TEXT NOT NULL DEFAULT 'whatsapp',
+                    score               TEXT NOT NULL DEFAULT 'Cold' CHECK (score IN ('Hot', 'Warm', 'Cold')),
+                    stage               TEXT NOT NULL DEFAULT 'Interested' CHECK (stage IN ('Interested', 'Negotiating', 'Converted', 'Lost')),
+                    product_interest    TEXT,
+                    service_needed      TEXT,
+                    client_name         TEXT,
+                    sender_name         TEXT,
+                    quantity            TEXT,
+                    order_size          TEXT,
+                    rate                TEXT,
+                    quality             TEXT,
+                    target_date         TEXT,
+                    delivery_through    TEXT,
+                    latest_intent       TEXT,
+                    latest_sentiment    TEXT DEFAULT 'neutral',
+                    keywords            TEXT NOT NULL DEFAULT '[]',
+                    message_count       INTEGER NOT NULL DEFAULT 0,
+                    inbound_count       INTEGER NOT NULL DEFAULT 0,
+                    outbound_count      INTEGER NOT NULL DEFAULT 0,
+                    last_interaction_at TEXT,
+                    followup_status     TEXT NOT NULL DEFAULT 'pending',
+                    followup_plan       TEXT NOT NULL DEFAULT 'Long-Term Nurturing',
+                    notes               TEXT,
+                    urgency             TEXT CHECK (urgency IN ('low', 'medium', 'high')),
+                    insight_summary     TEXT,
+                    next_followup_at    TEXT,
+                    last_synced_at      TEXT,
+                    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    UNIQUE (contact_id, order_number)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO leads_v2 (
+                    id, contact_id, order_number, order_key, order_label, source, score, stage,
+                    product_interest, service_needed, client_name, sender_name, quantity,
+                    order_size, rate, quality, target_date, delivery_through,
+                    latest_intent, latest_sentiment, keywords, message_count,
+                    inbound_count, outbound_count, last_interaction_at, followup_status,
+                    followup_plan, notes, urgency, insight_summary, next_followup_at,
+                    last_synced_at, created_at, updated_at
+                )
+                SELECT
+                    id, contact_id, COALESCE(order_number, 1), COALESCE(NULLIF(order_key, ''), 'order-1'),
+                    order_label, source, score, stage,
+                    product_interest, service_needed, client_name, sender_name, quantity,
+                    order_size, rate, quality, target_date, delivery_through,
+                    latest_intent, latest_sentiment, keywords, message_count,
+                    inbound_count, outbound_count, last_interaction_at, followup_status,
+                    followup_plan, notes, urgency, insight_summary, next_followup_at,
+                    last_synced_at, created_at, updated_at
+                FROM leads
+                """
+            )
+            conn.execute("DROP TABLE leads")
+            conn.execute("ALTER TABLE leads_v2 RENAME TO leads")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_contact_order_key ON leads (contact_id, order_key)")
+    conn.execute(
+        """
+        UPDATE leads
+        SET order_label = 'Order #' || COALESCE(order_number, 1) ||
+            COALESCE(' · ' || NULLIF(COALESCE(service_needed, product_interest), ''), '')
+        WHERE order_label IS NULL OR order_label = ''
+        """
+    )
     if "urgency" not in ta_cols:
         conn.execute("ALTER TABLE text_analyses ADD COLUMN urgency TEXT")
     if "excel_sync_status" not in msg_cols:

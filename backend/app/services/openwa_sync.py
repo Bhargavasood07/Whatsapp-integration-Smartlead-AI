@@ -251,34 +251,46 @@ async def _merge_contact_ids(conn: Any, legacy_id: str, target_id: str, best_nam
             await cur.execute(f"UPDATE {table} SET contact_id = %s WHERE contact_id = %s", (target_id, legacy_id))
 
         await cur.execute(
-            "SELECT id, score, stage, product_interest, service_needed, client_name, sender_name, "
-            "quantity, order_size, rate, quality, target_date, delivery_through, latest_intent, "
-            "message_count, inbound_count, outbound_count, notes FROM leads WHERE contact_id = %s",
+            "SELECT * FROM leads WHERE contact_id = %s ORDER BY COALESCE(order_number, 1) ASC",
             (target_id,),
         )
-        target_lead = await cur.fetchone()
-        await cur.execute("SELECT * FROM leads WHERE contact_id = %s", (legacy_id,))
-        legacy_lead = await cur.fetchone()
-        if legacy_lead and not target_lead:
+        target_leads = await cur.fetchall()
+        await cur.execute(
+            "SELECT * FROM leads WHERE contact_id = %s ORDER BY COALESCE(order_number, 1) ASC",
+            (legacy_id,),
+        )
+        legacy_leads = await cur.fetchall()
+        if legacy_leads and not target_leads:
             await cur.execute("UPDATE leads SET contact_id = %s WHERE contact_id = %s", (target_id, legacy_id))
-        elif legacy_lead and target_lead:
-            await cur.execute(
-                """
-                UPDATE leads
-                SET message_count = COALESCE(message_count, 0) + %s,
-                    inbound_count = COALESCE(inbound_count, 0) + %s,
-                    outbound_count = COALESCE(outbound_count, 0) + %s,
-                    updated_at = NOW()
-                WHERE contact_id = %s
-                """,
-                (
-                    int(legacy_lead.get("message_count") or 0),
-                    int(legacy_lead.get("inbound_count") or 0),
-                    int(legacy_lead.get("outbound_count") or 0),
-                    target_id,
-                ),
-            )
-            await cur.execute("DELETE FROM leads WHERE contact_id = %s", (legacy_id,))
+        elif legacy_leads and target_leads:
+            max_order = max(int(r.get("order_number") or 1) for r in target_leads)
+            primary_target = target_leads[-1]
+            for lrow in legacy_leads:
+                # Merge identical single-order stubs cleanly, otherwise preserve distinct orders sequentially
+                if len(legacy_leads) == 1 and not (lrow.get("quantity") or lrow.get("rate") or lrow.get("quality")):
+                    await cur.execute(
+                        """
+                        UPDATE leads
+                        SET message_count = COALESCE(message_count, 0) + %s,
+                            inbound_count = COALESCE(inbound_count, 0) + %s,
+                            outbound_count = COALESCE(outbound_count, 0) + %s,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (
+                            int(lrow.get("message_count") or 0),
+                            int(lrow.get("inbound_count") or 0),
+                            int(lrow.get("outbound_count") or 0),
+                            str(primary_target["id"]),
+                        ),
+                    )
+                    await cur.execute("DELETE FROM leads WHERE id = %s", (str(lrow["id"]),))
+                else:
+                    max_order += 1
+                    await cur.execute(
+                        "UPDATE leads SET contact_id = %s, order_number = %s, updated_at = NOW() WHERE id = %s",
+                        (target_id, max_order, str(lrow["id"])),
+                    )
 
         await cur.execute("SELECT id FROM customer_memory WHERE contact_id = %s", (target_id,))
         target_mem = await cur.fetchone()

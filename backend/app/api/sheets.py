@@ -377,86 +377,36 @@ async def ingest_analyzed_lead_for_google_sheets(payload: N8NSheetIngestRequest)
                     )
             plan = followup_plan_for(score)
             stage_val = payload.stage if payload.stage in ("Interested", "Negotiating", "Converted", "Lost") else "Interested"
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT COUNT(*) AS total_cnt, "
-                    "SUM(CASE WHEN direction='inbound' THEN 1 ELSE 0 END) AS in_cnt, "
-                    "SUM(CASE WHEN direction='outbound' THEN 1 ELSE 0 END) AS out_cnt "
-                    "FROM messages WHERE contact_id = %s",
-                    (contact_id,),
-                )
-                cnts = await cur.fetchone() or {}
-                total_cnt = max(1, int(cnts.get("total_cnt") or 0))
-                in_cnt = int(cnts.get("in_cnt") or (1 if direction == "inbound" else 0))
-                out_cnt = int(cnts.get("out_cnt") or (1 if direction == "outbound" else 0))
-                await cur.execute(
-                    """
-                    INSERT INTO leads (
-                        contact_id, source, score, stage, followup_plan,
-                        product_interest, service_needed, client_name, sender_name,
-                        quantity, order_size, rate, quality, target_date, delivery_through,
-                        latest_intent, latest_sentiment, keywords, urgency, insight_summary,
-                        notes, message_count, inbound_count, outbound_count,
-                        last_interaction_at, last_synced_at
-                    )
-                    VALUES (%s, 'whatsapp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (contact_id) DO UPDATE SET
-                        score = CASE
-                            WHEN leads.score = 'Hot' OR EXCLUDED.score = 'Hot' THEN 'Hot'
-                            WHEN leads.score = 'Warm' OR EXCLUDED.score = 'Warm' THEN 'Warm'
-                            ELSE EXCLUDED.score
-                        END,
-                        followup_plan = EXCLUDED.followup_plan,
-                        product_interest = COALESCE(EXCLUDED.product_interest, leads.product_interest),
-                        service_needed = COALESCE(EXCLUDED.service_needed, leads.service_needed),
-                        client_name = COALESCE(EXCLUDED.client_name, leads.client_name),
-                        sender_name = COALESCE(EXCLUDED.sender_name, leads.sender_name),
-                        quantity = COALESCE(EXCLUDED.quantity, leads.quantity),
-                        order_size = COALESCE(EXCLUDED.order_size, leads.order_size),
-                        rate = COALESCE(EXCLUDED.rate, leads.rate),
-                        quality = COALESCE(EXCLUDED.quality, leads.quality),
-                        target_date = COALESCE(EXCLUDED.target_date, leads.target_date),
-                        delivery_through = COALESCE(EXCLUDED.delivery_through, leads.delivery_through),
-                        latest_intent = EXCLUDED.latest_intent,
-                        latest_sentiment = EXCLUDED.latest_sentiment,
-                        keywords = EXCLUDED.keywords,
-                        urgency = EXCLUDED.urgency,
-                        insight_summary = EXCLUDED.insight_summary,
-                        notes = COALESCE(NULLIF(EXCLUDED.notes, ''), leads.notes),
-                        message_count = EXCLUDED.message_count,
-                        inbound_count = EXCLUDED.inbound_count,
-                        outbound_count = EXCLUDED.outbound_count,
-                        last_interaction_at = EXCLUDED.last_interaction_at,
-                        last_synced_at = NOW(),
-                        updated_at = NOW()
-                    """,
-                    (
-                        contact_id,
-                        score,
-                        stage_val,
-                        plan,
-                        service_needed,
-                        service_needed,
-                        client_name,
-                        final_sender,
-                        quantity,
-                        order_size,
-                        rate,
-                        quality,
-                        time_due,
-                        delivery_through,
-                        intent,
-                        sentiment,
-                        payload.keywords or [],
-                        urgency,
-                        summary,
-                        payload.notes.strip() or None,
-                        total_cnt,
-                        in_cnt,
-                        out_cnt,
-                        now_iso,
-                    ),
-                )
+            from app.services.order_router import upsert_contact_order_lead
+
+            route_res = await upsert_contact_order_lead(
+                conn,
+                contact_id=contact_id,
+                source="whatsapp",
+                score=score,
+                stage=stage_val,
+                followup_plan=plan,
+                product_interest=service_needed,
+                service_needed=service_needed,
+                client_name=client_name,
+                sender_name=final_sender,
+                quantity=quantity,
+                order_size=order_size,
+                rate=rate,
+                quality=quality,
+                target_date=time_due,
+                delivery_through=delivery_through,
+                latest_intent=intent,
+                latest_sentiment=sentiment,
+                keywords=payload.keywords or [],
+                urgency=urgency,
+                insight_summary=summary,
+                notes=payload.notes.strip() or None,
+                message_text=payload.message.strip(),
+                last_interaction_at=now_iso,
+                preserve_paused_existing=True,
+                mark_synced=True,
+            )
             analysis_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             await record_analysis_metrics(
                 conn,
@@ -473,6 +423,11 @@ async def ingest_analyzed_lead_for_google_sheets(payload: N8NSheetIngestRequest)
             return {
                 "status": "stored",
                 "score": score,
+                "order_action": route_res.get("action"),
+                "order_number": route_res.get("order_number"),
+                "order_label": route_res.get("order_label"),
+                "paused_preserved": route_res.get("paused_preserved"),
+                "lead_id": route_res.get("lead_id"),
                 "analysis_ms": analysis_ms,
                 "extracted": {
                     "score": score,

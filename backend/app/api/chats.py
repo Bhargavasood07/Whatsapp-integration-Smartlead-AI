@@ -43,6 +43,10 @@ async def list_chats(
                     l.score AS lead_score,
                     l.stage AS lead_stage,
                     (
+                        SELECT COUNT(*) FROM leads lx
+                        WHERE lx.contact_id = c.id
+                    ) AS order_count,
+                    (
                         SELECT m.body FROM messages m
                         WHERE m.contact_id = c.id
                         ORDER BY m.sent_at DESC LIMIT 1
@@ -57,7 +61,12 @@ async def list_chats(
                         WHERE d.contact_id = c.id AND d.status = 'pending'
                     ) AS pending_drafts
                 FROM contacts c
-                LEFT JOIN leads l ON l.contact_id = c.id
+                LEFT JOIN leads l ON l.id = (
+                    SELECT l2.id FROM leads l2
+                    WHERE l2.contact_id = c.id
+                    ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
+                    LIMIT 1
+                )
                 ORDER BY COALESCE(
                     (SELECT MAX(sent_at) FROM messages m WHERE m.contact_id = c.id),
                     c.updated_at
@@ -135,7 +144,12 @@ async def list_inbox_messages(
                     COALESCE(ems.row_index, m.excel_row_index) AS excel_row_index
                 FROM messages m
                 JOIN contacts c ON c.id = m.contact_id
-                LEFT JOIN leads l ON l.contact_id = c.id
+                LEFT JOIN leads l ON l.id = (
+                    SELECT l2.id FROM leads l2
+                    WHERE l2.contact_id = c.id
+                    ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
+                    LIMIT 1
+                )
                 LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
                 {where}
                 ORDER BY m.sent_at DESC
@@ -156,7 +170,12 @@ async def list_inbox_messages(
                     SUM(CASE WHEN COALESCE(ems.status, m.excel_sync_status, 'pending') = 'failed' THEN 1 ELSE 0 END) AS failed
                 FROM messages m
                 JOIN contacts c ON c.id = m.contact_id
-                LEFT JOIN leads l ON l.contact_id = c.id
+                LEFT JOIN leads l ON l.id = (
+                    SELECT l2.id FROM leads l2
+                    WHERE l2.contact_id = c.id
+                    ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
+                    LIMIT 1
+                )
                 LEFT JOIN excel_message_sync ems ON ems.message_id = m.id
                 """
             )
@@ -189,7 +208,12 @@ async def messages_feed(limit: int = Query(default=50, ge=1, le=200)) -> dict:
                        COALESCE(s.status, m.excel_sync_status, 'pending') AS excel_sync_status
                 FROM messages m
                 JOIN contacts c ON c.id = m.contact_id
-                LEFT JOIN leads l ON l.contact_id = c.id
+                LEFT JOIN leads l ON l.id = (
+                    SELECT l2.id FROM leads l2
+                    WHERE l2.contact_id = c.id
+                    ORDER BY COALESCE(l2.order_number, 1) DESC, COALESCE(l2.last_interaction_at, l2.updated_at) DESC
+                    LIMIT 1
+                )
                 LEFT JOIN excel_message_sync s ON s.message_id = m.id
                 ORDER BY m.sent_at DESC
                 LIMIT %s
@@ -214,7 +238,9 @@ async def get_chat_messages(
             await cur.execute(
                 """
                 SELECT
-                    l.id, l.source, l.score, l.stage, l.product_interest, l.quantity, l.target_date,
+                    l.id, COALESCE(l.order_number, 1) AS order_number, l.order_key, l.order_label,
+                    l.source, l.score, l.stage, l.product_interest, l.service_needed, l.quantity,
+                    l.rate, l.quality, l.target_date, l.order_size, l.delivery_through,
                     l.latest_intent, l.latest_sentiment, l.keywords, l.message_count,
                     l.inbound_count, l.outbound_count, l.last_interaction_at,
                     l.followup_status, l.followup_plan, l.next_followup_at, l.notes,
@@ -223,10 +249,12 @@ async def get_chat_messages(
                 FROM leads l
                 LEFT JOIN customer_memory cm ON cm.contact_id = l.contact_id
                 WHERE l.contact_id = %s
+                ORDER BY COALESCE(l.order_number, 1) ASC
                 """,
                 (str(chat_id),),
             )
-            lead = await cur.fetchone()
+            orders = await cur.fetchall()
+            lead = orders[-1] if orders else None
             await cur.execute(
                 """
                 SELECT
@@ -242,7 +270,7 @@ async def get_chat_messages(
                 (str(chat_id), limit),
             )
             messages = list(reversed(await cur.fetchall()))
-    return {"contact": contact, "lead": lead, "messages": messages}
+    return {"contact": contact, "lead": lead, "orders": orders, "messages": messages}
 
 
 @router.post("/{chat_id}/pause")
@@ -354,34 +382,18 @@ async def import_whatsapp_export(payload: ChatExportImportRequest) -> dict:
                 elif m["direction"] == "inbound":
                     last_inbound_body = m["body"]
 
-            if pool.dialect == "sqlite":
-                await cur.execute(
-                    """
-                    INSERT INTO leads (contact_id, source, message_count, inbound_count, outbound_count, last_interaction_at)
-                    VALUES (%s, 'export', %s, %s, %s, %s)
-                    ON CONFLICT (contact_id) DO UPDATE SET
-                        message_count = leads.message_count + EXCLUDED.message_count,
-                        inbound_count = leads.inbound_count + EXCLUDED.inbound_count,
-                        outbound_count = leads.outbound_count + EXCLUDED.outbound_count,
-                        last_interaction_at = COALESCE(MAX(leads.last_interaction_at, EXCLUDED.last_interaction_at), EXCLUDED.last_interaction_at),
-                        updated_at = NOW()
-                    """,
-                    (contact_id, inserted, inbound_added, outbound_added, latest_ts),
-                )
-            else:
-                await cur.execute(
-                    """
-                    INSERT INTO leads (contact_id, source, message_count, inbound_count, outbound_count, last_interaction_at)
-                    VALUES (%s, 'export', %s, %s, %s, %s)
-                    ON CONFLICT (contact_id) DO UPDATE SET
-                        message_count = leads.message_count + EXCLUDED.message_count,
-                        inbound_count = leads.inbound_count + EXCLUDED.inbound_count,
-                        outbound_count = leads.outbound_count + EXCLUDED.outbound_count,
-                        last_interaction_at = GREATEST(COALESCE(leads.last_interaction_at, EXCLUDED.last_interaction_at), EXCLUDED.last_interaction_at),
-                        updated_at = NOW()
-                    """,
-                    (contact_id, inserted, inbound_added, outbound_added, latest_ts),
-                )
+            from app.services.order_router import upsert_contact_order_lead
+
+            await upsert_contact_order_lead(
+                conn,
+                contact_id=contact_id,
+                source="export",
+                inc_message_count=inserted,
+                inc_inbound_count=inbound_added,
+                inc_outbound_count=outbound_added,
+                last_interaction_at=latest_ts,
+                preserve_paused_existing=True,
+            )
 
             score = None
             intent = None
@@ -424,28 +436,22 @@ async def import_whatsapp_export(payload: ChatExportImportRequest) -> dict:
                             score,
                         ),
                     )
-                await cur.execute(
-                    """
-                    UPDATE leads
-                    SET score = %s,
-                        latest_intent = %s,
-                        latest_sentiment = %s,
-                        keywords = %s,
-                        product_interest = COALESCE(%s, product_interest),
-                        next_followup_at = %s,
-                        followup_plan = %s
-                    WHERE contact_id = %s
-                    """,
-                    (
-                        score,
-                        intent,
-                        sentiment,
-                        analysis.keywords,
-                        analysis.lead_details.product_interest,
-                        next_fu,
-                        plan,
-                        contact_id,
-                    ),
+                await upsert_contact_order_lead(
+                    conn,
+                    contact_id=contact_id,
+                    source="export",
+                    score=score,
+                    followup_plan=plan,
+                    product_interest=analysis.lead_details.product_interest,
+                    service_needed=analysis.lead_details.service_needed or analysis.lead_details.product_interest,
+                    quantity=analysis.lead_details.quantity,
+                    target_date=analysis.lead_details.target_date,
+                    latest_intent=intent,
+                    latest_sentiment=sentiment,
+                    keywords=analysis.keywords,
+                    next_followup_at=next_fu,
+                    message_text=last_inbound_body,
+                    preserve_paused_existing=True,
                 )
         await conn.commit()
 

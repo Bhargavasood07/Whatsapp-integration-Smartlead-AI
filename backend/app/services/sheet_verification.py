@@ -227,9 +227,14 @@ def compare_lead_snapshots(
     old_meta: dict[str, Any],
     new_meta: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compare Old Sheet vs New Sheet rows for daily verification audit."""
+    """Compare Old Sheet vs New Sheet rows for daily verification audit (multi-order aware)."""
     def _key(r: dict[str, str]) -> str:
-        return (r.get("Phone Number") or r.get("Lead ID") or "").strip()
+        lid = (r.get("Lead ID") or "").strip()
+        if lid:
+            return lid
+        phone = (r.get("Phone Number") or "").strip()
+        ol = (r.get("Order List") or "").strip()
+        return f"{phone}::{ol}" if (phone and ol) else phone
 
     old_map = {_key(r): r for r in old_leads if _key(r)}
     new_map = {_key(r): r for r in new_leads if _key(r)}
@@ -248,6 +253,7 @@ def compare_lead_snapshots(
         "Follow-up Status",
         "Summary / Notes",
         "Last Message",
+        "Order List",
     )
 
     added: list[dict[str, str]] = []
@@ -346,6 +352,9 @@ async def _fetch_pre_cutoff_snapshot(conn: Any, cutoff_iso: str) -> tuple[list[d
                 c.id AS cid,
                 c.phone,
                 c.name AS contact_name,
+                l.order_number,
+                l.order_key,
+                l.order_label,
                 l.source,
                 l.score,
                 l.stage,
