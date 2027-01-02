@@ -1319,15 +1319,41 @@ async def request_openwa_pairing_code(payload: OpenWAPairingRequest) -> dict[str
     if not settings.openwa_api_key.strip():
         raise HTTPException(
             status_code=400,
-            detail="OPENWA_API_KEY is not configured yet. Connect OpenWA first.",
+            detail="OPENWA_API_KEY is not configured yet. Connect your Live Backend Bridge or enter your OpenWA API Key first.",
+        )
+    digits = "".join(ch for ch in payload.phone_number if ch.isdigit())
+    if len(digits) < 8:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a valid WhatsApp phone number including country code (at least 8 digits).",
         )
     client = OpenWAClient()
     try:
-        sid = payload.session_id.strip() or await client.resolve_session_id()
+        sid = payload.session_id.strip()
+        if not sid:
+            try:
+                sid = await client.resolve_session_id()
+            except OpenWAError:
+                created = await client.create_session(name="smartlead")
+                sid = str(created.get("id") or "").strip()
+                if not sid:
+                    raise
         session = await client.get_session(sid)
-        if str(session.get("status") or "") in {"created", "disconnected", "failed", ""}:
+        sess_status = str(session.get("status") or "")
+        if sess_status == "ready":
+            raw_phone = str(session.get("phone") or "").strip()
+            linked_phone = extract_phone_from_openwa(raw_phone) if raw_phone else settings.wa_business_number
+            return {
+                "status": "already_ready",
+                "session_id": sid,
+                "phone": linked_phone,
+                "code": "",
+                "message": f"WhatsApp session is already linked and LIVE ({linked_phone or 'ready'})! No pairing code needed.",
+                "raw": session,
+            }
+        if sess_status in {"created", "disconnected", "failed", "action_required", ""}:
             await client.start_session(sid)
-        res = await client.request_pairing_code(sid, payload.phone_number)
+        res = await client.request_pairing_code(sid, digits)
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=400, detail=f"OpenWA pairing code failed: {exc}") from exc
     except OpenWAError as exc:

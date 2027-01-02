@@ -514,6 +514,37 @@ def render_sidebar(health: dict[str, Any] | None = None) -> None:
         if st.session_state.get("token"):
             owner = esc(st.session_state.get("owner_email", "owner"))
             st.caption(f"Signed in: `{owner}`")
+            if is_cloud or is_embedded or st.session_state.get("live_api_base_url"):
+                with st.expander("🔌 Live Backend Bridge", expanded=(is_cloud and is_embedded)):
+                    with st.form("sidebar_live_bridge_form"):
+                        sb_url = st.text_input(
+                            "Backend URL",
+                            value=st.session_state.get("live_api_base_url") or "",
+                            placeholder="https://...trycloudflare.com",
+                        )
+                        sb_pwd = st.text_input(
+                            "Password",
+                            type="password",
+                            placeholder="Owner password",
+                        )
+                        if st.form_submit_button("Connect Live", type="primary", width="stretch"):
+                            ok, msg = api_client.connect_live_backend_url(
+                                sb_url,
+                                email=st.session_state.get("owner_email") or "owner@omission.in",
+                                password=sb_pwd,
+                            )
+                            if ok:
+                                st.success(msg)
+                                st.rerun()
+                            else:
+                                st.error(msg)
+                    if st.session_state.get("live_api_base_url") and st.button(
+                        "Disconnect Bridge", key="sb_disconnect_bridge", width="stretch"
+                    ):
+                        st.session_state.pop("live_api_base_url", None)
+                        api_client.clear_backend_cache()
+                        st.cache_data.clear()
+                        st.rerun()
             if st.button("Sign Out", width="stretch"):
                 st.session_state.clear()
                 st.rerun()

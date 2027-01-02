@@ -119,13 +119,9 @@ tab_openwa, tab_whapi, tab_official, tab_meta, tab_monitor, tab_fallback = st.ta
 )
 
 with tab_openwa:
+    conn_info = api_client.backend_connection_info()
+    is_cloud_sandbox = bool(conn_info.get("is_cloud") and conn_info.get("is_embedded"))
     st.subheader("Connect OpenWA Self-Hosted WhatsApp API Gateway (Free X-API-Key)")
-    st.info(
-        "Powered by **rmyndharis/OpenWA** running locally with auto-generated `X-API-Key` auth. "
-        "Scan the WhatsApp Linked Devices QR code (or request an 8-character pairing code) below — "
-        "live messages automatically stream through **n8n (`:5678/webhook/openwa-lead-qualifier`)** "
-        "into SmartLead's SQLite/Supabase DB, lead scoring, Google Sheets, and Excel Online."
-    )
 
     try:
         owa_state = api_client.get("/automation/openwa-session")
@@ -133,9 +129,50 @@ with tab_openwa:
         owa_state = {"configured": False, "status": "error", "error": _format_api_error(exc)}
 
     owa_status = str(owa_state.get("status") or "not_configured")
+    owa_configured = bool(owa_state.get("configured"))
+
+    if is_cloud_sandbox and not owa_configured:
+        st.warning(
+            "**Cloud Sandbox Active:** Streamlit Cloud cannot reach `http://localhost:2785` or local `.env` (`OPENWA_API_KEY`) directly. "
+            "Connect your running **Live Localhost Backend (`:8000` HTTPS tunnel)** below to immediately use your local OpenWA WhatsApp session, pairing/QR, and live 18+ leads."
+        )
+        with st.container(border=True):
+            st.markdown("#### 🌐 1-Click Live Localhost Bridge (Recommended for Website)")
+            with st.form("openwa_cloud_bridge_form"):
+                ob1, ob2 = st.columns([2.2, 1.2])
+                ob_url = ob1.text_input(
+                    "Live Backend HTTPS URL (Cloudflare Tunnel to port 8000)",
+                    value=st.session_state.get("live_api_base_url") or "",
+                    placeholder="https://your-api-tunnel.trycloudflare.com",
+                )
+                ob_pwd = ob2.text_input(
+                    "Confirm Owner Password",
+                    type="password",
+                    placeholder="Optional if same JWT",
+                )
+                if st.form_submit_button("🔌 Connect Live Localhost Backend", type="primary"):
+                    ok, msg = api_client.connect_live_backend_url(
+                        ob_url,
+                        email=st.session_state.get("owner_email") or "owner@omission.in",
+                        password=ob_pwd,
+                    )
+                    if ok:
+                        st.session_state["connect_flash"] = msg
+                        st.rerun()
+                    else:
+                        st.error(msg)
+            st.caption("For automatic connection on every visit, add `API_BASE_URL = \"https://...\"` in Streamlit Cloud App Settings -> Secrets.")
+    else:
+        st.info(
+            "Powered by **rmyndharis/OpenWA** with `X-API-Key` auth. "
+            "Scan the WhatsApp Linked Devices QR code (or request an 8-character pairing code) below — "
+            "live messages automatically stream through **n8n (`:5678/webhook/openwa-lead-qualifier`)** "
+            "into SmartLead's DB, lead scoring, and Google Sheets."
+        )
+
     st_top1, st_top2 = st.columns([4, 1])
     st_top1.caption(
-        f"Gateway: `{owa_state.get('base_url') or 'http://localhost:2785'}` · "
+        f"Gateway: `{owa_state.get('base_url') or ('https://your-openwa-tunnel.trycloudflare.com' if is_cloud_sandbox else 'http://localhost:2785')}` · "
         f"Session ID: `{owa_state.get('session_id') or 'Not Created'}` · "
         f"Status: **`{owa_status}`**"
         + (f" · Linked Phone: **{owa_state.get('phone')}**" if owa_state.get("phone") else "")
@@ -157,19 +194,18 @@ with tab_openwa:
             else:
                 qr_col1.image(qr_val, caption="WhatsApp Linked Devices QR", width=260)
         except Exception:
-            qr_col1.warning("Could not decode QR preview; open http://localhost:2785 directly to scan.")
+            qr_col1.warning("Could not decode QR preview; open your OpenWA Gateway URL directly to scan.")
         qr_col2.markdown(
             """
             **Link your WhatsApp Business App in 15 seconds:**
             1. Open **WhatsApp Business** on your phone.
             2. Tap **Settings (⋮)** -> **Linked Devices** -> **Link a Device**.
-            3. Scan this QR code (or generate an **8-character pairing code** below), then click **Refresh OpenWA**.
+            3. Scan this QR code (or use the **8-character pairing code** below), then click **Refresh OpenWA**.
             """
         )
-    elif owa_state.get("configured"):
+    elif owa_configured:
         st.warning(
-            f"OpenWA session status is currently `{owa_status}`. Click **Connect / Start OpenWA Session** below "
-            "or open the OpenWA Dashboard at http://localhost:2785."
+            f"OpenWA session status is currently `{owa_status}`. Click **Connect / Start OpenWA Session** below."
         )
         if owa_state.get("error"):
             st.caption(f"Details: {owa_state['error']}")
@@ -180,42 +216,22 @@ with tab_openwa:
             f"**`{st.session_state['openwa_pairing_code']}`**"
         )
 
-    with st.expander("📱 Alternative: Link with 8-Character Phone Pairing Code (No QR Camera Needed)", expanded=False):
-        with st.form("openwa_pairing_form"):
-            p1, p2 = st.columns([2, 1])
-            pair_phone = p1.text_input(
-                "Your WhatsApp Phone Number (digits with country code)",
-                value=agent.get("wa_business_number") or "",
-                placeholder="9198XXXXXXXX",
-            )
-            pair_sid = p2.text_input(
-                "Session ID (optional)",
-                value=owa_state.get("session_id") or "",
-            )
-            if st.form_submit_button("🔢 Generate Pairing Code"):
-                if not pair_phone.strip():
-                    st.error("Enter your WhatsApp phone number including country code (e.g. 9198XXXXXXXX).")
-                else:
-                    try:
-                        p_res = api_client.post(
-                            "/automation/openwa-pairing-code",
-                            {"phone_number": pair_phone.strip(), "session_id": pair_sid.strip()},
-                        )
-                        st.session_state["openwa_pairing_code"] = p_res.get("code") or str(p_res)
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Pairing code request failed: {_format_api_error(exc)}")
-
+    default_gw_url = (
+        agent.get("openwa_base_url")
+        if (agent.get("openwa_base_url") and not (is_cloud_sandbox and "localhost" in str(agent.get("openwa_base_url"))))
+        else ("" if is_cloud_sandbox else "http://localhost:2785")
+    )
     with st.form("openwa_connect_form"):
         oc1, oc2 = st.columns(2)
         openwa_api_key = oc1.text_input(
-            "OpenWA X-API-Key (leave blank to reuse saved .env key)",
+            "OpenWA X-API-Key (leave blank on localhost to reuse .env key)",
             type="password",
-            placeholder="owa_k1_... (auto-provisioned from Docker container)",
+            placeholder="owa_k1_... (from OpenWA container startup logs)",
         )
         openwa_base_url = oc2.text_input(
             "OpenWA Gateway Base URL",
-            value=agent.get("openwa_base_url") or "http://localhost:2785",
+            value=default_gw_url,
+            placeholder="https://your-openwa-tunnel.trycloudflare.com" if is_cloud_sandbox else "http://localhost:2785",
         )
         oc3, oc4, oc5 = st.columns(3)
         openwa_route = oc3.selectbox(
@@ -231,25 +247,72 @@ with tab_openwa:
         openwa_n8n_url = oc5.text_input("n8n Internal Webhook Base", value="http://host.docker.internal:5678")
 
         if st.form_submit_button("⚡ Connect / Start OpenWA Session & Wire n8n", type="primary"):
-            try:
-                res = api_client.post(
-                    "/automation/connect-openwa",
-                    {
-                        "openwa_api_key": openwa_api_key.strip(),
-                        "openwa_base_url": openwa_base_url.strip() or "http://localhost:2785",
-                        "openwa_session_id": (owa_state.get("session_id") or "").strip(),
-                        "session_name": openwa_session_name.strip() or "smartlead",
-                        "webhook_route": openwa_route,
-                        "n8n_base_url": openwa_n8n_url.strip() or "http://host.docker.internal:5678",
-                    },
+            if not openwa_api_key.strip() and not owa_configured:
+                st.error(
+                    "Enter your `OpenWA X-API-Key` and Gateway URL first (or connect your Live Localhost Backend Bridge above)."
                 )
-                st.session_state["connect_flash"] = (
-                    f"OpenWA session `{res.get('session_id')}` status: `{res.get('session_status')}`. "
-                    + (res.get("next_step") or "")
+            elif is_cloud_sandbox and (not openwa_base_url.strip() or "localhost" in openwa_base_url or "127.0.0.1" in openwa_base_url):
+                st.error(
+                    "On Streamlit Cloud, `localhost` is unreachable. Either connect your Live Backend Bridge (:8000 tunnel) above or enter an HTTPS OpenWA Gateway URL."
                 )
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not connect OpenWA: {_format_api_error(exc)}")
+            else:
+                try:
+                    res = api_client.post(
+                        "/automation/connect-openwa",
+                        {
+                            "openwa_api_key": openwa_api_key.strip(),
+                            "openwa_base_url": openwa_base_url.strip() or "http://localhost:2785",
+                            "openwa_session_id": (owa_state.get("session_id") or "").strip(),
+                            "session_name": openwa_session_name.strip() or "smartlead",
+                            "webhook_route": openwa_route,
+                            "n8n_base_url": openwa_n8n_url.strip() or "http://host.docker.internal:5678",
+                        },
+                    )
+                    st.session_state["connect_flash"] = (
+                        f"OpenWA session `{res.get('session_id')}` status: `{res.get('session_status')}`. "
+                        + (res.get("next_step") or "")
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not connect OpenWA: {_format_api_error(exc)}")
+
+    with st.expander("📱 Alternative: Link with 8-Character Phone Pairing Code (No QR Camera Needed)", expanded=(owa_status in ("qr_ready", "created", "disconnected"))):
+        if owa_status == "ready":
+            st.info(
+                f"WhatsApp is already linked & LIVE as **{owa_state.get('phone') or 'your business number'}**. "
+                "No pairing code is needed unless linking a new unlinked session ID."
+            )
+        elif not owa_configured:
+            st.info(
+                "Connect your **Live Localhost Backend Bridge** above (or enter your **OpenWA X-API-Key** & Gateway URL) before requesting a pairing code."
+            )
+        with st.form("openwa_pairing_form"):
+            p1, p2 = st.columns([2, 1])
+            pair_phone = p1.text_input(
+                "Your WhatsApp Phone Number (digits with country code)",
+                value=agent.get("wa_business_number") or "",
+                placeholder="9198XXXXXXXX",
+            )
+            pair_sid = p2.text_input(
+                "Session ID (optional)",
+                value=owa_state.get("session_id") or "",
+            )
+            if st.form_submit_button("🔢 Generate Pairing Code", disabled=(not owa_configured)):
+                if not pair_phone.strip():
+                    st.error("Enter your WhatsApp phone number including country code (e.g. 9198XXXXXXXX).")
+                else:
+                    try:
+                        p_res = api_client.post(
+                            "/automation/openwa-pairing-code",
+                            {"phone_number": pair_phone.strip(), "session_id": pair_sid.strip()},
+                        )
+                        if p_res.get("status") == "already_ready":
+                            st.info(p_res.get("message") or "OpenWA session is already linked and ready!")
+                        else:
+                            st.session_state["openwa_pairing_code"] = p_res.get("code") or str(p_res)
+                            st.rerun()
+                    except Exception as exc:
+                        st.error(f"Pairing code request failed: {_format_api_error(exc)}")
 
     col_t1, col_t2 = st.columns(2)
     if col_t1.button("▶ Run 1-Click OpenWA Signed Webhook Self-Test", key="openwa_self_test_btn"):

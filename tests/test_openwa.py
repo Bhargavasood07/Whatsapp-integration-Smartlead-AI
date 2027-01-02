@@ -648,3 +648,39 @@ def test_openwa_catchup_sync_handles_individual_kind_and_missed_incoming(tmp_pat
         assert {i["body"] for i in items} == {"Want 50 wedding boxes by Friday", "[Image]"}
         assert all("243683576258652" not in i["phone_number"] for i in all_items)
         assert all(i["phone_number"] != "+919211210387" for i in items)
+
+
+def test_openwa_pairing_code_handles_ready_and_spaced_phone(tmp_path, monkeypatch):
+    from app.db import pool
+
+    db_file = tmp_path / "openwa_pairing_edge.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_file}")
+    monkeypatch.setattr(settings, "local_demo_mode", True)
+    monkeypatch.setattr(settings, "openwa_api_key", "owa_k1_pair_edge")
+    monkeypatch.setattr(settings, "openwa_session_id", "sess-ready")
+    monkeypatch.setattr(pool, "dialect", "postgres")
+
+    async def _fake_req_ready(self, method: str, path: str, **kwargs):
+        if path == "/sessions/sess-ready":
+            return {"id": "sess-ready", "status": "ready", "phone": "919211210387@c.us"}
+        return {}
+
+    monkeypatch.setattr(OpenWAClient, "_request_with_retry", _fake_req_ready)
+    token, _ = create_access_token(settings.owner_email)
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as client:
+        r_ready = client.post(
+            "/automation/openwa-pairing-code",
+            headers=headers,
+            json={"phone_number": "+91 9211210387"},
+        )
+        assert r_ready.status_code == 200
+        assert r_ready.json()["status"] == "already_ready"
+        assert r_ready.json()["phone"] == "+919211210387"
+
+        r_short = client.post(
+            "/automation/openwa-pairing-code",
+            headers=headers,
+            json={"phone_number": "+--123--"},
+        )
+        assert r_short.status_code == 400
